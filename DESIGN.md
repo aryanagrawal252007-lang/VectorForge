@@ -45,3 +45,40 @@ bottom of their section.
   `requirements.txt` only install on 3.12+, so install instructions use `pip install -e ".[dev]"`.
 - **One smoke test from the start.** pytest exits with code 5 when it finds no tests, which CI
   treats as failure. `tests/test_package.py` checks the package imports and was installed by pip.
+
+## Distance metrics (step 5)
+
+`vectorforge/metrics.py`: `l2_norms`, `normalize`, `dot_product`, `cosine_similarity`,
+`squared_euclidean`, `distance(q, X, metric)` with metric `"l2"`, `"cosine"` or `"dot"`.
+
+- **One query or a batch, same code.** `q @ X.T` maps (D,) -> (N,) and (Q, D) -> (Q, N); a
+  batch of queries is one BLAS matrix multiply (SIMD, cache blocking, several cores) instead of
+  Q separate passes. Time O(QND), memory O(QN) for the result.
+- **Squared Euclidean via the expansion** ||q - x||^2 = ||q||^2 - 2 q.x + ||x||^2. The middle
+  term is the same matrix multiply; ||x||^2 can be precomputed once per vector (`x_sq_norms`).
+  Computing q - x directly would need a (Q, N, D) temporary: 51.2 GB for 100 queries against
+  1M x 128 in float32, versus 0.4 GB for the (Q, N) result. Squared, because the square root
+  does not change the ranking.
+- **Known precision limit.** In float32 (~7 significant digits) the expansion subtracts nearly
+  equal large numbers (catastrophic cancellation). Measured: vectors with values ~1000 have
+  ||x||^2 ~ 1.3e8, where float32 steps by 8.0, so near-duplicates with true distance ~0.01 came
+  out as -16 ... 8. We clip at 0 so distances are never negative, but such near-duplicates tie
+  and cannot be ordered. Harmless for normalised embeddings (error ~1e-7). If it ever matters:
+  recompute only the final top-K with the direct formula.
+- **Cosine without copying X.** (q . x) / (||q|| ||x||) on the (Q, N) result instead of
+  normalising X on every call (an N x D copy). Clipped to [-1, 1] so 1 - cos is never negative.
+  (The vector store will normalise once at insert, so cosine search becomes a dot product.)
+- **Zero vectors score 0, never NaN.** A zero vector has no direction; 0/0 = NaN would silently
+  break every sort and top-K because all comparisons with NaN are false. `normalize` leaves it as
+  zeros and `cosine_similarity` returns 0 for any pair involving it.
+- **float32 throughout, in-place arithmetic.** Inputs are converted with `np.asarray` (no copy
+  when already float32). Formulas update one (Q, N) array in place (`*=`, `out=`) instead of
+  creating a new array per operator.
+- **Shape errors fail loudly.** Mismatched D or a non-matrix X raises `ValueError` before any
+  maths, instead of a confusing broadcast error or, worse, a silently wrong broadcast.
+- **Tests:** every function against slow float64 Python loops (`np.allclose`, tolerance 1e-4),
+  for one query and a batch; the hand-worked 2-D example; cos = 1 / 0 / -1. Each protection was
+  checked by deleting it and watching its test fail.
+  *Not chosen:* Python loops in the engine (interpreter overhead per multiply),
+  `np.linalg.norm(q - X)` (same temporary + needless square roots), scipy / scikit-learn
+  distance functions (forbidden), float64 (2x memory, precision ranking does not need).
