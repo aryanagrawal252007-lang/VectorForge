@@ -166,3 +166,62 @@ def test_bad_shapes_raise(func):
         func(np.ones(3), np.ones((5, 4)))  # D = 3 vs D = 4
     with pytest.raises(ValueError, match=r"X must have shape \(N, D\)"):
         func(np.ones(4), np.ones(4))  # X is a single vector, not a matrix
+
+
+# --- score convention (step 6): smaller = more similar, for every metric -------------
+
+
+@pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
+def test_argmin_finds_planted_nearest(metric):
+    """Hide one clearly best vector per query at a random row; argmin must find each one."""
+    rng = np.random.default_rng(1)
+    X = rng.standard_normal((1000, 32)).astype(np.float32)
+    Q = rng.standard_normal((5, 32)).astype(np.float32)
+    rows = rng.choice(len(X), size=len(Q), replace=False)  # where each winner is hidden
+    for q, row in zip(Q, rows, strict=True):
+        if metric == "l2":
+            X[row] = q + rng.normal(0, 0.01, 32)  # almost the same point
+        elif metric == "cosine":
+            X[row] = 5 * q  # same direction, 5x longer: only direction counts
+        else:
+            X[row] = 10 * q  # same direction, much longer: the biggest q . x
+
+    assert np.array_equal(distance(Q, X, metric).argmin(axis=1), rows)  # batch
+    assert distance(Q[0], X, metric).argmin() == rows[0]  # single query
+
+
+def test_distance_ranks_like_similarity(data):
+    """Each conversion reverses (or keeps) the order exactly, so the winner is unchanged.
+
+    Compared with the slow references, so this does not just check our code against itself.
+    """
+    Q, X = data
+    best_cos = ref_all_pairs(ref_cosine, Q, X).argmax(axis=1)  # biggest similarity
+    best_dot = ref_all_pairs(ref_dot, Q, X).argmax(axis=1)
+    best_l2 = np.sqrt(ref_all_pairs(ref_sq_l2, Q, X)).argmin(axis=1)  # true distance, with sqrt
+    assert np.array_equal(distance(Q, X, "cosine").argmin(axis=1), best_cos)
+    assert np.array_equal(distance(Q, X, "dot").argmin(axis=1), best_dot)
+    assert np.array_equal(distance(Q, X, "l2").argmin(axis=1), best_l2)  # sqrt skipped
+
+
+def test_l2_and_cosine_agree_on_unit_vectors(data):
+    """For unit vectors ||q - x||^2 = 1 - 2 cos + 1 = 2 (1 - cos): identical rankings."""
+    # The lesson's example: q = (1, 0), x = (0.6, 0.8) -> 0.16 + 0.64 = 0.8 = 2 * (1 - 0.6)
+    assert distance([1, 0], [[0.6, 0.8]], "l2") == pytest.approx([0.8])
+    assert distance([1, 0], [[0.6, 0.8]], "cosine") == pytest.approx([0.4])
+
+    Q, X = (normalize(a) for a in data)
+    l2, cos = distance(Q, X, "l2"), distance(Q, X, "cosine")
+    assert np.allclose(l2, 2 * cos, **TOL)
+    assert np.array_equal(l2.argmin(axis=1), cos.argmin(axis=1))
+
+
+def test_dot_prefers_longer_vectors():
+    """The dot product is not a true distance: a longer vector beats an identical one.
+
+    Searching for the biggest dot product is MIPS (maximum inner product search). This
+    test pins the behaviour down so nobody "fixes" it by accident.
+    """
+    q, X = [1, 0], [[1, 0], [2, 0]]
+    assert distance(q, X, "dot").argmin() == 1  # (2, 0) wins over the identical (1, 0)
+    assert distance(q, X, "cosine") == pytest.approx([0, 0])  # cosine: a tie, length ignored

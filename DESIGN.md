@@ -82,3 +82,35 @@ bottom of their section.
   *Not chosen:* Python loops in the engine (interpreter overhead per multiply),
   `np.linalg.norm(q - X)` (same temporary + needless square roots), scipy / scikit-learn
   distance functions (forbidden), float64 (2x memory, precision ranking does not need).
+
+## Score convention (step 6)
+
+**Every score in VectorForge is a distance: smaller = more similar.** `distance(q, X, metric)`
+is the single place where a metric becomes a score:
+
+| metric   | score          | range       | best |
+|----------|----------------|-------------|------|
+| `l2`     | ‖q − x‖²       | [0, ∞)      | 0    |
+| `cosine` | 1 − cos(q, x)  | [0, 2]      | 0    |
+| `dot`    | −(q · x)       | (−∞, ∞)     | most negative |
+
+- **Why one convention.** Similarities (dot, cosine) are bigger-is-better, distances are
+  smaller-is-better. Mixing them fails silently: for q = (1, 0), a near vector (0.9, 0.1) and an
+  opposite one (−1, 0), `argmin` of cosine *similarity* picks the opposite vector. With one rule,
+  top-K, IVF probing and HNSW heaps all share the same "smallest first" code.
+- **Why the conversions are safe.** 1 − s and −s are monotonic decreasing, so they reverse the
+  order exactly and keep the same winner; skipping √ in L2 keeps the order too. Cost O(QN),
+  negligible next to the O(QND) matrix multiply.
+- **Why these conversions.** 1 − cos is never negative and 0 means "same direction", so it reads
+  like a distance (the angle arccos(cos) gives the same order but costs more). −dot is the
+  simplest order-reversing map; 1/dot would break at zero and for negative values.
+- **L2 and cosine agree on unit vectors.** ‖q − x‖² = 1 − 2 cos + 1 = 2 (1 − cos), so on normalised
+  embeddings both metrics produce identical rankings.
+- **Dot is not a true distance (MIPS).** A vector need not be nearest to itself: for q = (1, 0),
+  x = (2, 0) beats the identical (1, 0). Indexes that assume "close = similar" can do worse with
+  raw dot; for RAG we normalise, which makes dot equal to cosine.
+- **Tests:** `argmin` finds a planted best vector for all three metrics (one query and a batch);
+  winners match the slow float64 references; the 2 (1 − cos) identity; the MIPS behaviour.
+  Breaking either conversion fails 4–5 tests.
+  *Not chosen:* bigger-is-better everywhere (papers for k-means and HNSW use smallest-is-closest),
+  a per-metric "direction" flag passed to every index (each caller must remember it: the same bug).
