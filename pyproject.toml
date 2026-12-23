@@ -10,7 +10,12 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=2.0",
+    "typer>=0.12",
 ]
+
+# `pip install` creates a `vectorforge` command that runs the Typer app in cli.py.
+[project.scripts]
+vectorforge = "vectorforge.cli:app"
 
 [project.optional-dependencies]
 dev = [

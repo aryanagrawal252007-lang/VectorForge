@@ -236,3 +236,38 @@ ascending; (N,) -> (k',), (Q, N) -> (Q, k'), k' = min(k, N).
   Python indexes. Thread scaling is measured on purpose in step 23. (EXPERIMENTS.md E2.)
 - **Measured baseline** (E2): at 100K x 128, 216 queries/s one at a time and 861 batched; single
   queries at 100K x 384 are memory-bound (155 MB read in 11 ms).
+
+## Engine facade and first CLI command (step 10)
+
+`vectorforge/engine.py`: `VectorForge` (`create`, `insert`, `search`) and `Hit(id, distance)`.
+`vectorforge/cli.py`: `vectorforge search DATA.npy --query 1,1 -k 5` (Typer).
+
+- **One front door (facade).** The CLI, the REST API (step 29) and the RAG app (step 32) use
+  only `VectorForge`; it owns an `Index` and hides the store, metrics and top-k behind three
+  methods. Switching index is one string, `VectorForge.create(dim, index="hnsw")`, looked up in
+  the `INDEXES` registry (`{"flat": FlatIndex}`; each new index adds one line). An unknown name
+  lists the valid ones. `__init__` takes any ready-made `Index`, so tests can inject one.
+- **`dim` and `metric` are part of the `Index` interface** (abstract properties), so the engine
+  can rely on every index having them.
+- **Padding for machines, trimming for people.** Indexes return exactly k results padded with
+  (-1, +inf) so batches stay rectangular; `VectorForge.search` drops the padding and returns a
+  list of `Hit` NamedTuples (plain Python `int`/`float`: printable and JSON-ready for the API).
+  Fewer than k hits means the collection holds fewer than k vectors. Cost: O(k) per search on
+  top of the index. *Not chosen:* returning the raw arrays (callers would each have to know
+  about the -1 padding).
+- **`insert` accepts one vector or a batch** and leaves every check to the store, so there is
+  one source of truth for validation and a bad batch still changes nothing.
+- **The CLI prints distances, not similarities**, with a header naming what the number is
+  ("squared Euclidean", "1 - cosine", "minus dot product"), so the whole project keeps one
+  smaller-is-closer convention.
+- **CLI safety and errors.** `.npy` files are loaded with `allow_pickle=False`: an object array
+  is stored with pickle, and unpickling can run arbitrary code. User mistakes (wrong query
+  length, bad metric, wrong number of ids, a 1-D data file) print one `Error:` line to stderr
+  and exit with code 1, never a traceback; Click's own usage errors (missing file, k < 1) exit
+  with 2. Tests run the CLI in-process with Typer's `CliRunner`.
+- **Typer** builds the command line from the function's type hints and generates `--help`;
+  `[project.scripts]` makes `pip install` create the `vectorforge` command. *Not chosen:*
+  `argparse` (standard library, about 3x the code). A callback makes `search` a sub-command
+  already, so adding `create`, `insert`, `info` (step 28) does not change how it is called.
+- **Known limit:** no saving yet, so the CLI rebuilds the index from the `.npy` file on every
+  call (O(ND)). Step 20 adds save/load, after which `search` will open a saved index instead.

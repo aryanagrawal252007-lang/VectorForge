@@ -40,6 +40,16 @@ class Index(ABC):
       - ids are the user's non-negative integer ids (see VectorStore)
     """
 
+    @property
+    @abstractmethod
+    def dim(self) -> int:
+        """Length D of every vector in this index."""
+
+    @property
+    @abstractmethod
+    def metric(self) -> str:
+        """The distance used: "l2", "cosine" or "dot" (see vectorforge.metrics)."""
+
     @abstractmethod
     def build(self, ids: ArrayLike, vectors: ArrayLike) -> None:
         """Replace the contents with these vectors (bulk load; approximate indexes train here)."""
