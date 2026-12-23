@@ -17,6 +17,10 @@ dev = [
     "pytest>=8",
     "ruff==0.17.8",
 ]
+# Only for the scripts in benchmarks/ (plots); the engine itself never imports it.
+bench = [
+    "matplotlib>=3.9",
+]
 
 [tool.setuptools.packages.find]
 include = ["vectorforge", "vectorforge.*"]

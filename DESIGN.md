@@ -153,3 +153,40 @@ is the single place where a metric becomes a score:
   bit for bit, for all three metrics; capacities 1, 2, 4, 4, 8, ...; every kind of bad input is
   rejected atomically; ids round-trip. Breaking doubling, cosine normalisation, the duplicate check
   or the read-only flag each fails its test (with copy-on-every-insert the suite ran 2.6x slower).
+
+## Top-K selection (step 8)
+
+`vectorforge/topk.py`: `topk(scores, k) -> (indices, values)`, the k smallest scores sorted
+ascending; (N,) -> (k',), (Q, N) -> (Q, k'), k' = min(k, N).
+
+- **Partition, then sort only K.** `np.argpartition` (introselect: quickselect that falls back to
+  a guaranteed pivot rule, so it stays linear) moves the k smallest to the front in O(N), but in no
+  guaranteed order; we then sort just those k, O(k log k). Total O(N + k log k) per row instead of
+  O(N log N). Measured: ~9x faster than `argsort` at 100K-1M scores (EXPERIMENTS.md E1).
+- **Never trust argpartition's order.** NumPy 2.5 often returns the front already sorted for small
+  k, but not always (unordered at N = 100K, k = 100) and it is not documented. A test replaces
+  `np.argpartition` with one that shuffles the front (still a valid partition) and checks `topk`.
+  Before that test existed, deleting the final sort passed every test.
+- **Deterministic ties: lower index wins** (the same as a stable full sort). Duplicate vectors give
+  equal distances, and brute-force ground truth must not change between runs or NumPy versions.
+  argpartition picks among tied values arbitrarily (measured: different picks from a stable sort
+  on 1,000 scores with 50 distinct values), so one O(N) pass counts the boundary value; only rows
+  where a tied index was dropped are rebuilt. Cost: 1.2-1.6x the time of argpartition alone.
+- **Small-N fast path (N <= 1,024): one stable sort.** The partition path has ~40 µs fixed cost from
+  about a dozen small NumPy calls, so at N = 1K it was 2x slower than `argsort`. Stable sort wins
+  below ~1-2K scores (measured 27 vs 50 µs at 1,000; 86 vs 51 µs at 2,000), so small rows use it:
+  same answer, 0.049 -> 0.031 ms at 1K. Tests use rows of 5 x 1,024 so the partition path is still
+  exercised, plus a test on both sides of the threshold. A hybrid algorithm, like sorts that switch
+  to a simpler method for small inputs.
+- **K > N returns all N, sorted** (what `argsort(scores)[:k]` gives). Padding search results to K
+  with -1 is a search-API decision for step 9, not part of `topk`.
+- **Batches:** a (Q, N) matrix is handled row by row in one call. argpartition returns a (Q, N)
+  int64 index array: 800 MB for 100 queries x 1M scores, so large batches must be chunked (step 9).
+- **Memory-bound at 1M:** the speedup stops growing between 100K and 1M (8.6x -> 8.9x); likely the
+  scores (4 MB) plus indices (8 MB) leave the CPU cache. Recorded as a hypothesis, not yet verified.
+- *Not chosen:* full `argsort` (O(N log N)), `heapq.nsmallest` (O(N log K) but a Python loop over N),
+  `np.partition` (values only; we need indices for ids), a running size-K heap (right when scores
+  arrive one by one, as in HNSW, step 16; here all N arrive at once), arbitrary tie-breaking
+  (faster, but results could differ between runs).
+- **Dependencies:** matplotlib is an optional `bench` extra (`pip install -e ".[dev,bench]"`), used
+  only by `benchmarks/`; the engine still depends on NumPy alone.
