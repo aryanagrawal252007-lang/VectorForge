@@ -36,18 +36,21 @@ def _check_pair(q: ArrayLike, X: ArrayLike) -> tuple[np.ndarray, np.ndarray]:
     return q, X
 
 
-def _sq_norms(X: np.ndarray) -> np.ndarray:
-    """Squared length of every row: (D,) -> scalar, (N, D) -> (N,). O(ND) time.
+def squared_norms(X: ArrayLike) -> np.ndarray:
+    """Squared length ||x||^2 of every row: (D,) -> scalar, (N, D) -> (N,). O(ND) time.
 
     einsum "...d,...d->..." means: multiply each row with itself element by element and
     sum over d. Unlike (X * X).sum(axis=-1) it never builds an (N, D) temporary array.
+    Public because the vector store precomputes these at insert time for L2 search, and
+    must compute them exactly the way squared_euclidean does.
     """
+    X = _as_float32(X)
     return np.einsum("...d,...d->...", X, X)
 
 
 def l2_norms(X: ArrayLike) -> np.ndarray:
     """Length ||x|| of every row: (D,) -> scalar, (N, D) -> (N,). O(ND) time, O(N) memory."""
-    return np.sqrt(_sq_norms(_as_float32(X)))
+    return np.sqrt(squared_norms(X))
 
 
 def normalize(X: ArrayLike) -> np.ndarray:
@@ -106,7 +109,7 @@ def squared_euclidean(
     """
     q, X = _check_pair(q, X)
     if x_sq_norms is None:
-        x_sq_norms = _sq_norms(X)
+        x_sq_norms = squared_norms(X)
     else:
         x_sq_norms = _as_float32(x_sq_norms)
         if x_sq_norms.shape != (X.shape[0],):
@@ -114,7 +117,7 @@ def squared_euclidean(
     # In-place steps on one (Q, N) array: no extra temporaries of that size.
     dists = q @ X.T
     dists *= -2
-    dists += _sq_norms(q)[..., None]
+    dists += squared_norms(q)[..., None]
     dists += x_sq_norms
     return np.maximum(dists, 0, out=dists)
 

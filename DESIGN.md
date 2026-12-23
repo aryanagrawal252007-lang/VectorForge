@@ -114,3 +114,42 @@ is the single place where a metric becomes a score:
   Breaking either conversion fails 4–5 tests.
   *Not chosen:* bigger-is-better everywhere (papers for k-means and HNSW use smallest-is-closest),
   a per-metric "direction" flag passed to every index (each caller must remember it: the same bug).
+
+## Vector store (step 7)
+
+`vectorforge/store.py`: `VectorStore(dim, metric="l2", initial_capacity=1024)` with `add`,
+`add_batch`, `row_of`, `get`, `len`, `in`, and read-only views `vectors`, `sq_norms`, `row_to_id`.
+
+- **One contiguous (N, D) float32 matrix.** Search is one BLAS matrix multiply over all rows,
+  which needs the vectors side by side in memory. *Not chosen:* a Python list of arrays (an O(ND)
+  `np.stack` copy on every query).
+- **Capacity doubles when full.** NumPy arrays cannot grow in place; doubling keeps total copying
+  under 2N rows, i.e. amortised O(1) per insert. Measured (D = 128): copying everything on every
+  insert (`np.vstack`) took 0.54 / 2.70 / 13.55 s for 5K / 10K / 20K inserts (quadratic), doubling
+  took 0.004 / 0.005 / 0.035 s. Cost: up to 2x memory right after a resize. One big batch grows
+  straight to the size it needs (`max(2 x capacity, needed)`), so bulk loads have no spare room.
+  *Not chosen:* growth x1.5 (less spare memory, more copies; both amortised O(1)), fixed
+  pre-allocation (needs N in advance), a list of fixed-size chunks (no big copies, but every search
+  would loop over chunks instead of one BLAS call).
+- **float32.** 1M x 384 MiniLM vectors = 1.54 GB (3.07 GB in float64); SIFT1M = 0.51 GB.
+- **User ids separate from rows.** Ids are non-negative integers chosen by the user; rows are
+  positions in the matrix. `id_to_row` is a dict (hash table, O(1) average lookup, ~74 B per entry
+  measured: 74 MB per 1M); `row_to_id` is an int64 array (8 MB per 1M) so K result rows become ids
+  in one NumPy step. Rows can move during compaction (step 21) without changing anyone's ids.
+  -1 is reserved for "no result". Integer ids save as `.npy` without pickle (step 20); text keys
+  can map to integer ids in the metadata table (step 22).
+- **Work done once at insert.** Cosine stores normalise vectors (cosine search becomes a dot
+  product); every store keeps ||x||^2 per row, computed by the same `squared_norms` function that
+  `squared_euclidean` uses, so passing `x_sq_norms=store.sq_norms` gives bit-identical distances.
+  A cosine store returns unit vectors from `get` (*not chosen:* keeping originals too, 2x memory).
+- **Atomic, validated batches.** Every check runs before anything is written: shape (B, D), one
+  integer id per vector, ids non-negative, no duplicates inside the batch or with stored ids, no
+  NaN/inf (one NaN vector would poison every search). A bad id at the end of a batch leaves the
+  store exactly as it was. `add` is `add_batch` with one vector, so they cannot disagree.
+- **Read-only views.** `vectors`, `sq_norms`, `row_to_id` are views of the filled rows (no copy),
+  marked read-only so an index cannot corrupt stored data. A resize moves the data, so callers
+  ask for the view again instead of keeping an old one.
+- **Tests:** 10K one-by-one inserts (starting at capacity 1, 14 doublings) equal one batch insert,
+  bit for bit, for all three metrics; capacities 1, 2, 4, 4, 8, ...; every kind of bad input is
+  rejected atomically; ids round-trip. Breaking doubling, cosine normalisation, the duplicate check
+  or the read-only flag each fails its test (with copy-on-every-insert the suite ran 2.6x slower).
