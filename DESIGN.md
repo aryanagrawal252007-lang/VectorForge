@@ -177,7 +177,9 @@ ascending; (N,) -> (k',), (Q, N) -> (Q, k'), k' = min(k, N).
   below ~1-2K scores (measured 27 vs 50 µs at 1,000; 86 vs 51 µs at 2,000), so small rows use it:
   same answer, 0.049 -> 0.031 ms at 1K. Tests use rows of 5 x 1,024 so the partition path is still
   exercised, plus a test on both sides of the threshold. A hybrid algorithm, like sorts that switch
-  to a simpler method for small inputs.
+  to a simpler method for small inputs. **Single rows only** (corrected in step 9): in a batch the
+  ~40 µs is paid once for all rows, so partitioning wins from 2-3 rows on (100 rows of 1,000:
+  9.9 µs/row partitioned vs 67 µs/row stable-sorted).
 - **K > N returns all N, sorted** (what `argsort(scores)[:k]` gives). Padding search results to K
   with -1 is a search-API decision for step 9, not part of `topk`.
 - **Batches:** a (Q, N) matrix is handled row by row in one call. argpartition returns a (Q, N)
@@ -190,3 +192,47 @@ ascending; (N,) -> (k',), (Q, N) -> (Q, k'), k' = min(k, N).
   (faster, but results could differ between runs).
 - **Dependencies:** matplotlib is an optional `bench` extra (`pip install -e ".[dev,bench]"`), used
   only by `benchmarks/`; the engine still depends on NumPy alone.
+
+## Index interface and FlatIndex (step 9)
+
+`vectorforge/indexes/base.py`: abstract class `Index` with `build`, `add`, `delete`, `search`,
+`search_batch`, `save`, `load`, `__len__`, and `pad_results`. `vectorforge/indexes/flat.py`:
+`FlatIndex(dim, metric)`, exact brute force on a `VectorStore`.
+
+- **One abstract interface.** Benchmarks, tests and the engine only use `Index`, so swapping
+  FlatIndex for an approximate index is one line. An abstract base class (ABC) makes Python refuse
+  to create an index that forgot a method. `delete` (step 21) and `save`/`load` (step 20) are
+  declared now so the interface does not change later; FlatIndex raises `NotImplementedError`
+  naming the step. *Not chosen:* duck typing with no base class (nothing catches a missing method).
+- **Brute force = steps 5-8 in a row**: distances to all N vectors (one BLAS call), `topk`, then
+  `row_to_id`. Exact, so recall is 1.0: the ground truth for every approximate index.
+  O(ND) per query, which is exactly the cost approximate indexes try to avoid.
+- **Reuses what the store precomputed** instead of calling `metrics.distance()`: stored ||x||^2
+  for l2 (saves an O(ND) pass per query); stored unit vectors for cosine, so only the queries are
+  normalised and distance = 1 - q_unit . x (saves an N x D copy per query). A test checks the
+  results against `distance()` + `topk` on the original vectors.
+- **Always exactly k results**, padded with id -1 and distance +inf when fewer exist (k > N now;
+  later an approximate index that finds too few candidates). Batch results stay rectangular
+  (Q, k); +inf sorts last so padding never looks like a neighbour. The engine (step 10) trims it.
+  *Not chosen:* variable-length results (breaks the batch shape).
+- **`search` is a batch of one** (one code path). **`search_batch` works in chunks** of queries,
+  each one matrix multiply plus one top-k, sized so the (chunk, N) distances (4 B per score) and
+  argpartition's indices (8 B per score) stay near 256 MiB (21 queries per chunk at N = 1M).
+  Measured: bigger chunks are faster (100K x 384: 1.27 ms per query with chunks of 100, 4.76 with
+  chunks of 1), so the default takes as many as fit. *Not chosen:* one unbounded (Q, N) matrix.
+- **`build` is atomic**: the new store is filled first and only then replaces the old one.
+- **Batch and single searches agree on ids, not on the last bits of distances.** BLAS sums the
+  same products in a different order for a 1-query and a 7-query multiply (different kernels and
+  blocking), and float addition is not associative, so distances can differ by ~1e-6. Tests
+  compare ids exactly and distances with a float32 tolerance. In a near-tie closer than ~1e-6 the
+  order could flip; ground truth for recall (step 11) must be computed one consistent way.
+- **Curse of dimensionality.** Measured on 10K uniform random points: the farthest point is 200x
+  farther than the nearest at D = 2, 2.2x at D = 32, 1.2x at D = 384. Tree indexes that skip
+  far-away regions cannot skip anything when all points are about equally far, so exact methods
+  degrade to brute force in high dimensions; this is why IVF and HNSW are approximate.
+- **Benchmarks pin BLAS to one thread.** OpenBLAS's default of 16 threads made small multiplies
+  up to 15x slower on this laptop (1K x 384: 5.77 ms vs 0.39 ms with 4 threads) and would make
+  brute force look like "more cores" rather than "a different algorithm" next to single-threaded
+  Python indexes. Thread scaling is measured on purpose in step 23. (EXPERIMENTS.md E2.)
+- **Measured baseline** (E2): at 100K x 128, 216 queries/s one at a time and 861 batched; single
+  queries at 100K x 384 are memory-bound (155 MB read in 11 ms).

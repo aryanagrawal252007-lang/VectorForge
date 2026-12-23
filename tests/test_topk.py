@@ -74,11 +74,14 @@ def test_does_not_rely_on_argpartition_order(monkeypatch, values):
 @pytest.mark.parametrize("n", [_SMALL_N - 1, _SMALL_N, _SMALL_N + 1])
 @pytest.mark.parametrize("values", ["distinct", "heavy-ties"])
 def test_both_sides_of_the_small_n_threshold_agree(n, values):
-    """The fast path (stable sort) and the argpartition path must give the same answer."""
+    """The fast path (one small row: stable sort) and the argpartition path (batches and
+    long rows) must give the same answer."""
     rng = np.random.default_rng(n)
     S = rng.random((3, n)).astype(np.float32) if values == "distinct" else rng.integers(0, 5, (3, n))
     for k in (1, 10, 100):
-        assert np.array_equal(topk(S, k)[0], expected(S, k)[0])
+        assert np.array_equal(topk(S, k)[0], expected(S, k)[0])  # batch: partition path
+        for row in S:  # single rows: fast path when n <= _SMALL_N
+            assert np.array_equal(topk(row, k)[0], expected(row, k)[0])
 
 
 def test_k_larger_than_n_returns_everything_sorted():

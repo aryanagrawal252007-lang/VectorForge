@@ -8,18 +8,19 @@ Run from the repository root:   python benchmarks/bench_topk.py
 Writes benchmarks/results/topk.csv and benchmarks/plots/topk_speedup.png.
 """
 
-import csv
 import os
-import platform
-import time
-from pathlib import Path
+
+# Same BLAS setting as every bench (see bench_flat.py). Top-K itself does not use BLAS,
+# so this does not change the numbers here; it keeps all benches on one rule.
+for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "1")
 
 import matplotlib.pyplot as plt
 import numpy as np
+from common import PLOTS_DIR, RESULTS_DIR, machine_info, save_csv, time_ms
 
 from vectorforge.topk import topk
 
-HERE = Path(__file__).resolve().parent
 NS = [1_000, 10_000, 100_000, 1_000_000]
 KS = [1, 10, 100]
 REPEATS = {1_000: 200, 10_000: 100, 100_000: 30, 1_000_000: 10}  # fewer runs when slow
@@ -53,30 +54,6 @@ METHODS = {
 }
 
 
-def time_ms(fn, scores, k, repeats):
-    """Mean and 95th-percentile time of fn(scores, k), in milliseconds."""
-    fn(scores, k)  # warm-up: the first call pays one-off costs (allocation, cold caches)
-    times = []
-    for _ in range(repeats):
-        start = time.perf_counter()
-        fn(scores, k)
-        times.append((time.perf_counter() - start) * 1e3)
-    return float(np.mean(times)), float(np.percentile(times, 95))
-
-
-def machine_info():
-    cpu = platform.machine()
-    try:
-        with open("/proc/cpuinfo") as f:
-            cpu = next(line.split(":", 1)[1].strip() for line in f if line.startswith("model name"))
-    except (OSError, StopIteration):
-        pass  # not Linux: keep the architecture name
-    return (
-        f"{cpu}, {os.cpu_count()} logical CPUs, "
-        f"Python {platform.python_version()}, NumPy {np.__version__}"
-    )
-
-
 def run():
     rng = np.random.default_rng(SEED)
     rows = []
@@ -88,7 +65,8 @@ def run():
             baseline_ms = None
             for name, fn in METHODS.items():
                 assert np.array_equal(fn(scores, k)[1], expected), name
-                mean_ms, p95_ms = time_ms(fn, scores, k, REPEATS[n])
+                times = time_ms(fn, scores, k, repeats=REPEATS[n])
+                mean_ms, p95_ms = float(np.mean(times)), float(np.percentile(times, 95))
                 baseline_ms = baseline_ms or mean_ms  # argsort runs first
                 rows.append({
                     "n": n, "k": k, "method": name, "repeats": REPEATS[n],
@@ -96,14 +74,6 @@ def run():
                     "speedup_vs_argsort": round(baseline_ms / mean_ms, 2),
                 })
     return rows
-
-
-def save_csv(rows, path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
 
 
 def plot(rows, path, machine):
@@ -137,8 +107,8 @@ def main():
     machine = machine_info()
     print(f"Machine: {machine}\n")
     rows = run()
-    save_csv(rows, HERE / "results" / "topk.csv")
-    plot(rows, HERE / "plots" / "topk_speedup.png", machine)
+    save_csv(rows, RESULTS_DIR / "topk.csv")
+    plot(rows, PLOTS_DIR / "topk_speedup.png", machine)
 
     by = {(r["n"], r["k"], r["method"]): r for r in rows}
     print(f"{'N':>9} {'K':>4} | {'argsort':>8} {'stable':>8} {'topk':>8} {'no-ties':>8} | "

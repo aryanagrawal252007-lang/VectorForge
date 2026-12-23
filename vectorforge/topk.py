@@ -3,10 +3,11 @@
 import numpy as np
 from numpy.typing import ArrayLike
 
-# At or below this many scores per row, one stable full sort is faster than the
-# argpartition path, whose ~12 small NumPy calls cost ~40 us even for tiny inputs.
-# Measured crossover: stable argsort 27 us vs 50 us at N = 1000, 86 us vs 51 us at N = 2000
-# (see EXPERIMENTS.md, top-K selection).
+# For ONE row of at most this many scores, one stable full sort is faster than the
+# argpartition path, whose ~12 small NumPy calls cost ~40 us per call even for tiny inputs.
+# Measured crossover: stable argsort 27 us vs 50 us at N = 1000, 86 us vs 51 us at N = 2000.
+# Only for a single row: in a batch that fixed cost is shared by all rows, so partitioning
+# wins from 2-3 rows on (100 rows of 1000: 9 us/row vs 67 us/row). See EXPERIMENTS.md E1, E2.
 _SMALL_N = 1024
 
 
@@ -22,8 +23,9 @@ def topk(scores: ArrayLike, k: int) -> tuple[np.ndarray, np.ndarray]:
     instead; then only those k are sorted (O(k log k)). Per row O(N + k log k), against
     O(N log N) for a full sort. Memory: argpartition returns an int64 index for every
     score, so a (Q, N) batch needs Q x N x 8 bytes on top of the scores.
-    Small rows (N <= _SMALL_N) skip all that and use one stable full sort: same answer,
-    less fixed overhead (a hybrid algorithm, like a sort that switches method on small inputs).
+    A single small row (N <= _SMALL_N) skips all that and uses one stable full sort: same
+    answer, less fixed overhead (a hybrid algorithm, like a sort that switches method on small
+    inputs). Batches always partition: their fixed overhead is shared by all rows.
     Scores must not contain NaN (the store and the metrics never produce it).
     """
     if isinstance(k, bool) or not isinstance(k, int | np.integer) or k < 0:
@@ -37,7 +39,7 @@ def topk(scores: ArrayLike, k: int) -> tuple[np.ndarray, np.ndarray]:
 
     if k == 0:
         idx = np.empty((rows.shape[0], 0), dtype=np.int64)
-    elif k == n or n <= _SMALL_N:  # a stable sort IS the answer; for small N it is faster
+    elif k == n or (len(rows) == 1 and n <= _SMALL_N):  # a stable sort IS the answer
         idx = np.argsort(rows, axis=1, kind="stable")[:, :k]
     else:
         idx = np.argpartition(rows, k - 1, axis=1)[:, :k]  # the k smallest, unordered
