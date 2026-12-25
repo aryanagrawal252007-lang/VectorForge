@@ -317,3 +317,46 @@ ascending; (N,) -> (k',), (Q, N) -> (Q, k'), k' = min(k, N).
   recall plots. FlatIndex reports its store: arrays at full capacity plus the id dict,
   estimated as `sys.getsizeof(dict)` + 64 B per entry (two int objects, 28 B each, rounded up
   to 32 B by Python's allocator); within 1% of tracemalloc at 10K, 100K and 1M ids.
+
+## k-means (step 12)
+
+`vectorforge/indexes/kmeans.py`: `kmeans(X, k, *, init, max_iter, tol, sample_size, seed)`
+returns `KMeansResult` (centroids, labels, inertia, n_iter, converged, inertia_history); the steps
+`assign`, `update_centroids`, `kmeans_plusplus`, `random_init` are public so tests and later
+steps can use them. Used by IVF (step 13) and PQ (step 26).
+
+- **Lloyd's algorithm**: assign every point to its nearest centroid, move every centroid to its
+  points' mean, repeat. Neither step can raise inertia (nearest centroid; the mean minimises the
+  sum of squared distances), so it always stops, at a local minimum. A test asserts the inertia
+  history never rises (allowing one part in a million: in float32 two nearly equidistant
+  centroids can be compared wrongly) and that a converged result is a fixed point.
+- **Seeding: greedy k-means++ by default.** Plain k-means++ (draw the next seed with probability
+  proportional to D^2) was the plan, but measured in 128-D its seeds covered only 79 of 100 true
+  clusters, and on three 2-D blobs 3 of 200 runs got stuck with two centroids in one blob. Greedy
+  k-means++ (scikit-learn's default) draws 2 + ln k candidates per step and keeps the one that
+  lowers total D^2 most: seeds covering 97 of 100 clusters and 0 of 200 stuck runs, final
+  inertia 1.07x ideal vs 1.40x. Candidates
+  are scored in one (trials, N) BLAS call, so seeding costs ~3x, not 7x. `init="k-means++"` and
+  `"random"` stay available (E4 compares all three). *Not chosen:* several full restarts
+  (`n_init`), which multiply the whole run instead of only the seeding.
+- **Roulette-wheel sampling**: cumulative sum of D^2, then `searchsorted` of a uniform number in
+  [0, total); point j is drawn with probability D^2_j / total. A chosen seed's D^2 is set to
+  exactly 0, so float32 noise cannot pick it twice.
+- **Assignment reuses `squared_euclidean`** (one BLAS multiply per chunk, centroid norms computed
+  once) in chunks of ~256 MiB, so 1M x 1,024 never needs a 4 GB matrix. Ties go to the lower
+  centroid.
+- **Update: sort by cluster, then sum each contiguous block in float64.** Measured at 100K x 128,
+  k = 256: 34 ms and exact, against 804 ms for `np.add.at` (row by row inside), 130-180 ms for
+  one-hot matmul, `reduceat` or per-column `bincount`. `sums[labels] += X` is wrong: with repeated
+  labels only the last write lands (a test checks every mean against a plain loop).
+- **Empty cluster**: moved onto the point farthest from its own centroid. That point's cost drops
+  to 0 and no other point gets worse, so inertia still cannot rise. (The mean of no points is 0/0.)
+- **Stopping**: no label changed, or inertia improved by less than `tol` = 1e-4 relative, or
+  `max_iter` = 25 (FAISS's default). `converged` says which.
+- **Training on a sample** (`sample_size`): Lloyd runs on m random rows, then all N rows are
+  assigned once, so `labels` and `inertia` always cover all of X. A centroid is a mean, whose error
+  shrinks like 1/sqrt(points); measured, 39 points per centroid cost 1.9% inertia for 9.9x less
+  time (E4).
+- **L2 only**: k-means minimises squared Euclidean distance. Cosine IVF will cluster unit vectors.
+- *Not chosen:* scikit-learn `KMeans` (forbidden); Elkan's triangle-inequality speed-up (O(Nk)
+  extra memory); mini-batch k-means (noisier; a sample already gives most of its speed).

@@ -184,3 +184,87 @@ distance (200 queries). BLAS: 1 thread.
 **Limits.** l2 only (all three metrics are checked in the tests and in E2). One clustered setting
 (100 clusters, spread 0.5): real embeddings are less cleanly separated, so recall on them will
 sit between these two cases. The 1K timings are sub-millisecond and the noisiest.
+
+## E4. k-means from scratch: seeding, k, and training on a sample (step 12)
+
+**Question.** (1) With k = the true number of clusters, how do random seeding, k-means++ and
+greedy k-means++ compare? (2) How do build time and inertia grow with k? (3) How much time does
+training on a sample save, and what does it cost in inertia on all points?
+
+**Setup.** Clustered data as in E3 (N = 100K, D = 128, 100 Gaussian clusters, spread 0.5; the
+script keeps the true centres) and Gaussian random data of the same size; seed 0; `tol` 1e-4,
+`max_iter` 25; BLAS 1 thread. *Ideal* inertia = N x spread^2 x D = 3.2M (every point with its own
+true centre). *Seeds cover*: true clusters holding at least one seed. *Found*: the number of
+distinct final centroids that are the nearest centroid of at least one true centre (each true
+centre is matched to its nearest final centroid; true clusters sharing a centroid count once, so
+100 means every true cluster got a centroid of its own).
+
+**Command.** `python benchmarks/bench_kmeans.py` (about 2 min) →
+`benchmarks/results/kmeans.csv`, `benchmarks/plots/kmeans.png`.
+
+**Result 1: seeding, k = 100** (mean of 5 seeds):
+
+| init | seeding s | total s | iterations | inertia / ideal | seeds cover | found |
+|---|---:|---:|---:|---:|---:|---:|
+| random | 0.00 | 0.85 | 4.6 | 1.573 | 62.4 | 83.2 |
+| k-means++ | 0.44 | 1.10 | 4.6 | 1.399 | 79.0 | 87.2 |
+| greedy k-means++ | 1.24 | 1.86 | 3.4 | **1.069** | **97.0** | **97.4** |
+
+**Result 2: k sweep** (greedy k-means++, all 100K points):
+
+| k | clustered: s | iterations | inertia / inertia at k = 1 | random: s | iterations | inertia / k = 1 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 0.84 | 9 | 0.825 | 0.79 | 9 | 0.973 |
+| 64 | 1.41 | 4 | 0.440 | 2.10 | 14 | 0.952 |
+| 256 | 7.33 | 9 | 0.201 | 8.99 | 17 | 0.926 |
+| 1024 | 29.31 | 12 | 0.195 | 30.18 | 14 | 0.891 |
+
+**Result 3: training sample** (clustered, k = 256, inertia measured on all 100K points):
+
+| sample | points per centroid | s | inertia / full |
+|---:|---:|---:|---:|
+| 10,000 | 39 | 0.73 | 1.019 |
+| 25,000 | 98 | 1.58 | 1.008 |
+| 50,000 | 195 | 3.74 | 1.003 |
+| 100,000 | 391 | 7.19 | 1.000 |
+
+![k-means: seeding, k sweep and sample size](benchmarks/plots/kmeans.png)
+
+**What it shows.**
+- **Seeding largely decides the answer; Lloyd recovers some missed clusters, not all.** All
+  three curves flatten within 2-4 iterations, at different heights. Lloyd does recover part of
+  what the seeds missed: random seeds cover 62.4 clusters and end with 83.2 found, k-means++
+  79.0 and 87.2. But neither gets close to 100 (inertia 1.57x and 1.40x ideal): a centroid only
+  moves to the mean of the points nearest to it, so it is rarely pulled across the empty space
+  into a far cluster that got no seed. Greedy seeding starts at 97.0 and ends at 97.4.
+- **Plain k-means++ is much weaker in 128-D than the 1-D textbook picture.** Inside one cluster
+  two points are ~2 x 0.25 x 128 = 64 apart (squared); across clusters ~288. A point in an unseeded
+  cluster is only ~4.5x likelier to be picked, so with 90 clusters seeded the next pick lands in a
+  new one only ~1/3 of the time: seeds cover 79 of 100 (random sampling: 62, theory 63.4). The same
+  weakness made 3 of 200 runs on three easy 2-D blobs stop with one centroid between two blobs.
+- **Greedy k-means++ fixes it** (2 + ln k candidates per step, keep the one that lowers total D^2
+  most): seeds cover 97 of 100 clusters (97.4 found), inertia 1.07x ideal against 1.40x, and
+  0 of 200 bad runs on the blobs.
+  Its seeding costs 2.8x plain (not 7x: all candidates are scored in one BLAS call that reads the
+  data once), and it needs fewer Lloyd iterations (3.4 vs 4.6), so total time is 1.7x. Made the
+  default.
+- **Inertia vs k is the "elbow"**: clustered data drops to 0.20 by k = 256 and stays there. 0.20 is
+  exactly the noise share of the variance (32 of 160 per point: spread^2 D vs centre spread D +
+  noise); past the true 100 clusters, extra centroids only split noise. Random data has no elbow:
+  even 1,024 centroids leave 89% of the variance.
+- **Build time grows ~linearly with k** (0.8 s → 29 s for 64x more centroids), since both seeding
+  and each Lloyd iteration are O(NkD).
+- **A sample is almost free in quality**: 39 points per centroid (FAISS's minimum) is 9.9x faster
+  for 1.9% more inertia; 98 per centroid is 4.6x faster for 0.8%. At 1M vectors this is what makes
+  training IVF's nlist = 1,024 cells take seconds instead of minutes.
+
+**Limits.** Synthetic, cleanly separated clusters; real embeddings have uneven, overlapping
+clusters, where seeding matters less and the elbow is blurred. Timings vary by up to ~30%
+between runs on this laptop: during the run reported here two browsers were open and 3.8 GB was
+in swap, and an earlier run of the same script was 15-30% faster (k = 1,024: 22.5 s vs 29.3 s)
+with identical inertia, clusters found and iterations (all seeds are fixed). One seed for the k and sample
+sweeps (seeding results use 5). Iteration counts are small because `tol` = 1e-4 stops as soon as
+an iteration improves inertia by less than 0.01%. Greedy seeding is not free at large k: at
+k = 1,024 it took 12.2 s on its own (plain k-means++: 4.5 s; both measured separately, in a
+quieter moment), a large part of the 29 s total above; training on a sample shrinks it in
+proportion.
