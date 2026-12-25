@@ -11,10 +11,12 @@ from vectorforge.datasets import Dataset, make_clustered, make_random
 from vectorforge.evaluation import (
     ROW_FIELDS,
     add_speedup,
+    build_index,
     evaluate,
     fingerprint,
     ground_truth,
     latency_stats,
+    measure,
     recall_at_k,
     save_csv,
     time_ms,
@@ -174,6 +176,19 @@ def test_evaluate_row_has_the_standard_columns():
     assert row["memory_mb"] == index.nbytes / 1e6 > 0
     assert row["build_s"] > 0 and row["mean_ms"] > 0 and row["batch_qps"] > 0
     assert math.isnan(row["speedup"])
+
+
+def test_measure_reuses_a_built_index_without_rebuilding(monkeypatch):
+    """What an nprobe sweep needs: build once with build_index, then measure many times."""
+    ds = make_random(500, 8, n_queries=20)
+    index = FlatIndex(8)
+    build_s = build_index(index, ds)
+    assert build_s > 0 and len(index) == ds.n
+    assert index.search(ds.vectors[7], 1)[0].tolist() == [7]  # ids = row numbers
+    monkeypatch.setattr(index, "build", lambda *args: pytest.fail("measure must not rebuild"))
+    row = measure("flat", index, ds, build_s=1.5, k=5, params={"p": 2}, batch_repeats=1)
+    assert tuple(row) == ROW_FIELDS
+    assert (row["build_s"], row["k"], row["params"], row["recall@10"]) == (1.5, 5, "p=2", 1.0)
 
 
 def test_add_speedup_divides_by_the_matching_baseline():

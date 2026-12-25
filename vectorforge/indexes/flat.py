@@ -98,21 +98,29 @@ class FlatIndex(Index):
         ids_parts, dist_parts = [], []
         # max(Q, 1): with zero queries the loop still runs once (on an empty chunk), so the
         # result has the right (0, k) shape and a bad k is still rejected by topk.
+        X, sq_norms = self._store.vectors, self._store.sq_norms
         for start in range(0, max(len(queries), 1), chunk_size):
-            dists = self._distances(queries[start : start + chunk_size])
+            dists = store_distances(queries[start : start + chunk_size], X, sq_norms, self.metric)
             rows, best = topk(dists, k)
             ids_parts.append(self._store.row_to_id[rows])  # rows -> the user's ids
             dist_parts.append(best)
         return pad_results(np.concatenate(ids_parts), np.concatenate(dist_parts), k)
 
-    def _distances(self, queries: np.ndarray) -> np.ndarray:
-        """(Q, N) distances, smaller = more similar, using what the store precomputed."""
-        X = self._store.vectors
-        if self.metric == "l2":
-            return squared_euclidean(queries, X, x_sq_norms=self._store.sq_norms)
-        if self.metric == "cosine":  # stored vectors are already unit length
-            sims = dot_product(normalize(queries), X)
-            np.clip(sims, -1, 1, out=sims)
-            return np.subtract(1, sims, out=sims)
-        dots = dot_product(queries, X)  # "dot"
-        return np.negative(dots, out=dots)
+
+def store_distances(
+    queries: np.ndarray, vectors: np.ndarray, sq_norms: np.ndarray, metric: str
+) -> np.ndarray:
+    """(Q, N) distances, smaller = more similar, to vectors prepared the VectorStore way.
+
+    "Prepared": unit length for "cosine", and sq_norms = ||x||^2 of every row for "l2".
+    The vectors can be a whole store (FlatIndex), the rows of a few cells, or IVF's
+    centroids: they only need to be prepared the same way. Queries are raw (not normalised).
+    """
+    if metric == "l2":
+        return squared_euclidean(queries, vectors, x_sq_norms=sq_norms)
+    if metric == "cosine":  # vectors are already unit length: only the query is normalised
+        sims = dot_product(normalize(queries), vectors)
+        np.clip(sims, -1, 1, out=sims)
+        return np.subtract(1, sims, out=sims)
+    dots = dot_product(queries, vectors)  # "dot"
+    return np.negative(dots, out=dots)

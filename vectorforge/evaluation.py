@@ -160,6 +160,13 @@ def time_queries(index: Index, queries: np.ndarray, k: int) -> list[float]:
 # --- one experiment = one row ------------------------------------------------------------
 
 
+def build_index(index: Index, ds: Dataset) -> float:
+    """Build `index` on ds with ids = row numbers 0..N-1; return the build time in seconds."""
+    start = time.perf_counter()
+    index.build(np.arange(ds.n), ds.vectors)
+    return time.perf_counter() - start
+
+
 def evaluate(
     name: str,
     index: Index,
@@ -170,17 +177,34 @@ def evaluate(
     cache_dir: str | Path | None = None,
     batch_repeats: int = 3,
 ) -> dict:
-    """Build `index` on ds (ids = row numbers) and measure it: one row with ROW_FIELDS.
+    """Build `index` on ds (ids = row numbers) and measure it: one row with ROW_FIELDS."""
+    build_s = build_index(index, ds)
+    return measure(
+        name, index, ds, build_s=build_s, k=k, params=params,
+        cache_dir=cache_dir, batch_repeats=batch_repeats,
+    )  # fmt: skip
 
+
+def measure(
+    name: str,
+    index: Index,
+    ds: Dataset,
+    *,
+    build_s: float,
+    k: int = 10,
+    params: dict | None = None,
+    cache_dir: str | Path | None = None,
+    batch_repeats: int = 3,
+) -> dict:
+    """Measure an index already built on ds by build_index: one row with ROW_FIELDS.
+
+    Separate from building so a sweep over a search-time setting (IVF's nprobe) trains
+    once and measures many times; build_s is the time of that one build.
     Each recall@K comes from its own search with that K (untimed): an approximate index
-    searched for 100 neighbours explores more, so its first 10 would flatter recall@10.
+    searched for 100 neighbours may explore more, so its first 10 would flatter recall@10.
     Latency is measured with k, one query at a time; batch_qps with one search_batch call.
     `speedup` is filled in by add_speedup once the brute-force row exists.
     """
-    start = time.perf_counter()
-    index.build(np.arange(ds.n), ds.vectors)
-    build_s = time.perf_counter() - start
-
     true_ids, _ = ground_truth(ds, GT_K, cache_dir)
     recalls = {
         f"recall@{rk}": recall_at_k(index.search_batch(ds.queries, rk)[0], true_ids, rk)

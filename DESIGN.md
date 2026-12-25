@@ -360,3 +360,70 @@ steps can use them. Used by IVF (step 13) and PQ (step 26).
 - **L2 only**: k-means minimises squared Euclidean distance. Cosine IVF will cluster unit vectors.
 - *Not chosen:* scikit-learn `KMeans` (forbidden); Elkan's triangle-inequality speed-up (O(Nk)
   extra memory); mini-batch k-means (noisier; a sample already gives most of its speed).
+
+## IVF index (step 13)
+
+`vectorforge/indexes/ivf.py`: `IVFIndex(dim, metric="l2", nlist=None, nprobe=8, *, train_size=None,
+seed=0)`, the first approximate index. k-means puts every vector into the cell of its nearest
+centroid (its Voronoi cell); a search ranks the nlist centroids and scans only the nprobe nearest
+cells, exactly. `probe(queries, nprobe)` returns those cells; `cell_ids(c)` and `cell_sizes`
+show what each cell holds.
+
+- **Cost model and nlist = sqrt(N).** A query costs nlist x D (rank the centroids) +
+  nprobe x N/nlist x D (scan the cells); with nprobe = 1 this is smallest at nlist = sqrt(N). So
+  `nlist=None` means round(sqrt(N)) at build time (316 at 100K).
+- **The border problem.** A true neighbour just across a cell border is missed unless its cell is
+  probed too: nprobe trades recall for speed. A 2-D test reproduces it (two "plus" shapes centred
+  on (0, 0) and (4, 0), query (1.9, 0), true neighbour (2.5, 0) in the other cell): nprobe 1
+  misses it, nprobe 2 finds it. The plus shapes were chosen after a first set of 8 points let
+  k-means stop in a local minimum that moved the border in 7 of 10 seeds.
+- **Same rule for cells and probes.** A vector's cell is the centroid with the smallest distance
+  under the index's own metric, and probes rank centroids by that same distance:
+  - l2: the k-means labels themselves.
+  - cosine: k-means on the unit vectors, then normalised centroids, cells by 1 - cosine.
+  - dot: cells by the largest inner product with the centroid (FAISS does the same). Not a true
+    distance, so no border guarantee; measured later.
+  *Not chosen:* the extra-dimension trick that turns inner-product search into L2 search.
+- **Inverted lists as two arrays.** `order` = all rows sorted by cell (stable, so ascending inside
+  a cell) and `offsets`, with cell c = `order[offsets[c]:offsets[c + 1]]`. That is 16 B per vector
+  (cell label + sorted row) instead of nlist small arrays. The vectors stay in the VectorStore.
+- **The candidate rows are sorted before scanning,** so ties go to the lower row as in FlatIndex:
+  with nprobe = nlist the ids are exactly FlatIndex's, ties included. A test puts two equally
+  distant vectors in different cells, with the higher row's cell probed first; without the sort
+  it fails.
+- **Training**: `kmeans` (greedy k-means++) on at most 256 points per cell (FAISS's
+  `max_points_per_centroid`; E4: a sample costs < 1% inertia), then every vector is assigned.
+- **`nprobe`** is a property and can be passed per call (`search(q, k, nprobe=4)`). It is capped
+  at nlist. Changing it needs no rebuild, so sweeps build once (`evaluation.build_index` + `measure`).
+- **`add` needs trained cells.** It assigns new vectors to the existing cells without retraining
+  (fine while new data looks like the training data); before `build` it raises. Not yet in the
+  engine's index registry, because `VectorForge.insert` uses `add`: it joins with the CLI `build`
+  command (step 28).
+- **search_batch**: ranking the cells is one (Q x nlist) matrix multiply for the whole batch;
+  scanning is one query at a time, because each query scans different cells.
+- **Shared distance code.** `store_distances(queries, vectors, sq_norms, metric)` (moved out of
+  FlatIndex) scores vectors prepared the VectorStore way (unit length for cosine, norms for l2):
+  the whole store for FlatIndex, the probed rows and the centroids for IVF.
+
+**Check at 100K x 128, nlist 316** (`python benchmarks/bench_ivf.py`, 1,000 queries, BLAS 1
+thread): nprobe = nlist gave FlatIndex's ids. The smallest nprobe with recall@10 >= 0.95 is **4 on
+clustered data** (1.3% of the cells, recall@10 0.993). There, one query at a time takes 0.24 ms
+against 2.85 ms for brute force: **11.7x faster for single queries**. Batched, the gap is
+smaller, **about 3.9x** (5,019 vs 1,291 QPS): FlatIndex answers a batch with one matrix multiply,
+while IVF still scans query by query. On **random data it is 229** (72.5% of the cells), where IVF
+is **roughly 3.5-5x slower** than brute force: 14.08 ms per query in the benchmark run, 10.08 ms
+when remeasured on 200 queries (the benchmark's p95 there was 30 ms, twice its mean: a sign of
+slow outliers; these large-nprobe timings are noisy on this laptop).
+Random 128-D data has no structure for cells to exploit (relative contrast 1.2, E3): the 10 nearest
+neighbours are scattered over most cells. Recall for every nprobe comes from one ranking of all
+cells per query (the scan is exact, so a neighbour is found exactly when its cell is probed),
+confirmed by real searches at 8 nprobe values per dataset.
+
+**Known cost of this layout**: a scanned vector costs ~5x a brute-force one (nprobe 64 scans 20% of
+the vectors in 2.7 ms, as long as FlatIndex takes for all of them: ~130 ns vs ~28 ns per vector).
+Each query sorts its candidate rows and gathers them into a new array (scattered reads, one
+copy), then scores the copy. At nprobe 229 the copy is 35 MiB, above the size where the memory
+allocator asks the operating system for fresh pages: measured 413 page faults and 3 ms of system
+time per query (of 10 ms); at nprobe 8 and 64 there are none (freed memory is reused). FAISS
+stores each cell's vectors contiguously instead; step 14's sweep will show whether that is worth
+doing here.
