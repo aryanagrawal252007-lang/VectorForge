@@ -425,5 +425,26 @@ Each query sorts its candidate rows and gathers them into a new array (scattered
 copy), then scores the copy. At nprobe 229 the copy is 35 MiB, above the size where the memory
 allocator asks the operating system for fresh pages: measured 413 page faults and 3 ms of system
 time per query (of 10 ms); at nprobe 8 and 64 there are none (freed memory is reused). FAISS
-stores each cell's vectors contiguously instead; step 14's sweep will show whether that is worth
-doing here.
+stores each cell's vectors contiguously instead; the step 14 sweep measured what that could save
+(below).
+
+**Choosing nlist and nprobe (step 14 sweep, E5).** `benchmarks/bench_ivf_sweep.py` measures
+nlist {64, 256, 1024} x nprobe {1-64} at 1K, 10K and 100K vectors.
+- **nlist = √N stays the default.** On clustered 100K the fastest settings use 256 or 1,024 cells
+  (11.5-12.6x brute force single), and √N = 316 lies between them. 64 cells are too coarse: one
+  probe already scans 2,253 vectors. 1,024 cells take 15 s to train (5-6x nlist 256) and are not
+  faster at recall >= 0.95: once a cell is smaller than a cluster, splitting it further barely
+  shrinks the scan, while ranking the centroids costs more.
+- **nprobe = 8 stays the default,** although nprobe 4 already gives recall@10 1.000 on the clustered
+  data and is about twice as fast. 100 clean clusters is a best case; real embeddings overlap more,
+  so the default keeps a margin until real data is measured (steps 30 and 39).
+- **IVF needs structure and size.** On random 128-D data no setting reached recall@10 0.90 faster
+  than brute force. At 1K vectors IVF is at most 1.4x faster on single queries and 2.5-3x slower
+  batched, so small collections are better served by FlatIndex.
+- **The scan is the cost to attack next.** A scanned vector costs 4-5x a brute-force one at 10K
+  and 100K (gather + copy, see above). At the best clustered setting, scanning is about 70% of
+  the query time, so a contiguous per-cell layout could make it about 2x faster (an estimate).
+  Not done in this step; it is a separate decision.
+- **Speedups depend on how they are measured.** Batched, brute force does one matrix multiply and
+  gains 3.6-3.8x at 100K while IVF gains 1.2-1.5x, so IVF's batched speedups are 2-3x smaller
+  (3.7-5.4x). Both are reported.

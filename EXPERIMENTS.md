@@ -11,7 +11,9 @@ script): our approximate indexes search with single-threaded Python, so a multi-
 force would mix "better algorithm" with "more cores", and on this laptop OpenBLAS's default of
 16 threads made small matrix multiplies up to 15x slower (see E2). Thread scaling is its own
 experiment (step 23). Machine for all entries: 13th Gen Intel Core i7-1360P (16 logical CPUs,
-performance + efficiency cores), Python 3.14.4, NumPy 2.5.5, OpenBLAS 0.3.34.
+performance + efficiency cores), Python 3.14.4, NumPy 2.5.5, OpenBLAS 0.3.34. **Since E5, runs are
+made with the browsers closed**: with swap full, brute force's batched search ran at half speed
+(E5, Measurement noise).
 
 ## E1. Top-K selection vs a full sort (step 8)
 
@@ -268,3 +270,163 @@ an iteration improves inertia by less than 0.01%. Greedy seeding is not free at 
 k = 1,024 it took 12.2 s on its own (plain k-means++: 4.5 s; both measured separately, in a
 quieter moment), a large part of the 29 s total above; training on a sample shrinks it in
 proportion.
+
+## E5. IVF parameter sweep: nlist x nprobe at 1K, 10K and 100K (step 14)
+
+**Question.** (1) How do recall and speed trade off as nprobe grows, for each nlist, and why do
+the curves bend? (2) For recall@10 >= 0.90, 0.95 and 0.99, which setting is fastest, and how much
+faster than brute force is it, one query at a time and batched? (3) How do build time and memory
+grow with nlist and N? (4) Were the predictions made before the run right?
+
+**Setup.** The data of E3: `make_clustered` (100 clusters, spread 0.5) and `make_random`;
+N = 1K, 10K, 100K; D = 128; 1,000 queries; l2; seed 0; k = 10. nlist = 64, 256, 1024 (1024
+skipped at 1K: more cells than vectors) x nprobe = 1, 2, 4, 8, 16, 32, 64: 112 settings. Each IVF
+is trained once (greedy k-means++ on min(N, 256 x nlist) points) and measured at every nprobe
+through the harness. *Single*: 1,000 searches one at a time. *Batched*: one `search_batch` of all
+1,000 queries; 10 timed calls for brute force (the baseline of every speedup), 3 for IVF (1 for
+the 4 settings per dataset that scan over 20K vectors per query, whose calls take 3-13 s). *Scanned*: mean
+vectors scanned per query. Every measured recall@10 matched the recall curve of `bench_ivf.py`
+(one ranking of all cells) within 1e-3; the curve also says how many probes a target needs when
+64 are not enough. BLAS: 1 thread. Browsers closed (see Measurement noise).
+
+**Command.** `python benchmarks/bench_ivf_sweep.py` (about 10 min) →
+`benchmarks/results/ivf_sweep.csv`, `ivf_sweep_curves.csv`, `ivf_sweep_builds.csv`;
+`benchmarks/plots/ivf_sweep.png` (single), `ivf_sweep_batch.png`, `ivf_build.png`.
+`--replot` redraws the plots and tables from the CSVs without measuring.
+
+**The baseline: brute force in this run** (clustered / random):
+
+| N | single query, ms | batched, QPS | gain from batching |
+|---:|---:|---:|---:|
+| 1,000 | 0.065 / 0.063 | 123,138 / 121,462 | 8.0x / 7.6x |
+| 10,000 | 0.165 / 0.171 | 13,589 / 13,114 | 2.2x / 2.2x |
+| 100,000 | 2.758 / 2.747 | 1,302 / 1,369 | 3.6x / 3.8x |
+
+At 1K the step 14 lesson said 0.03 ms, which was wrong: that counted only the arithmetic (0.014 ms
+for the distances, 0.018 ms for top-K), not the ~0.035 ms of fixed Python cost per call (checking
+input, padding, mapping rows to ids). E2 measured 0.112 ms with the same code on a busier machine.
+
+**Result 1: the fastest setting per target** (setting = nlist/nprobe; speedup over brute force on
+the same data and N). The fastest batched setting can differ from the fastest single one:
+
+| data | N | target | single: setting | recall@10 | scanned | ms | speedup | batched: setting | QPS | speedup |
+|---|---:|---:|---|---:|---:|---:|---:|---|---:|---:|
+| clustered | 1,000 | 0.90 | 64/2 | 0.917 | 102 | 0.046 | 1.4x | 256/4 | 50,289 | 0.4x |
+| clustered | 1,000 | 0.95 | 256/8 | 0.985 | 36 | 0.053 | 1.2x | 256/8 | 45,561 | 0.4x |
+| clustered | 1,000 | 0.99 | 256/16 | 0.997 | 74 | 0.058 | 1.1x | 256/16 | 36,879 | 0.3x |
+| clustered | 10,000 | 0.90-0.99 | 64/1 | 1.000 | 210 | 0.058 | 2.8x | 256/2; 256/4 | 40,571; 31,957 | 3.0x; 2.4x |
+| clustered | 100,000 | 0.90 | 1024/8 | 0.926 | 856 | 0.218 | **12.6x** | 1024/8 | 7,038 | **5.4x** |
+| clustered | 100,000 | 0.95, 0.99 | 256/4 | 1.000 | 1,630 | 0.240 | **11.5x** | 1024/16 | 4,939 | **3.8x** |
+| random | 1,000 | 0.90 | 64/32 | 0.922 | 734 | 0.115 | 0.5x | 64/32 | 11,503 | 0.1x |
+| random | 1,000 | 0.95, 0.99 | 64/64 | 1.000 | 1,000 | 0.148 | 0.4x | 64/64 | 8,548 | 0.1x |
+| random | 10,000 | 0.90-0.99 | 64/64 | 1.000 | 10,000 | 0.577 | 0.3x | 64/64 | 1,953 | 0.1x |
+| random | 100,000 | 0.90-0.99 | 64/64 | 1.000 | 100,000 | 12.923 | 0.2x | 64/64 | 78 | 0.1x |
+
+(Clustered 10K batched: 256/2 is fastest for 0.90, 256/4 for 0.95 and 0.99.) On random data only
+"open (almost) every cell" reaches 0.90, which is slower than brute force.
+
+**Result 2: the smallest nprobe reaching each target, per nlist**, with speedup single / batched.
+*Not reached*: no nprobe up to 64 gets there; the recall curve gives the nprobe it would need.
+
+| data | N | nlist | recall@10 >= 0.90 | >= 0.95 | >= 0.99 |
+|---|---:|---:|---|---|---|
+| clustered | 1,000 | 64 | 2: 1.4x / 0.4x | 8: 1.0x / 0.2x | 16: 0.8x / 0.2x |
+| clustered | 1,000 | 256 | 4: 1.3x / 0.4x | 8: 1.2x / 0.4x | 16: 1.1x / 0.3x |
+| clustered | 10,000 | 64 | 1: 2.8x / 2.2x | 1: 2.8x / 2.2x | 1: 2.8x / 2.2x |
+| clustered | 10,000 | 256 | 2: 2.8x / 3.0x | 4: 2.5x / 2.4x | 4: 2.5x / 2.4x |
+| clustered | 10,000 | 1024 | 8: 1.6x / 2.3x | 8: 1.6x / 2.3x | 16: 1.5x / 1.8x |
+| clustered | 100,000 | 64 | 1: 9.1x / 2.8x | 1: 9.1x / 2.8x | 1: 9.1x / 2.8x |
+| clustered | 100,000 | 256 | 4: 11.5x / 3.7x | 4: 11.5x / 3.7x | 4: 11.5x / 3.7x |
+| clustered | 100,000 | 1024 | 8: 12.6x / 5.4x | 16: 9.7x / 3.8x | 16: 9.7x / 3.8x |
+| random | 1,000 | 64 | 32: 0.5x / 0.1x | 64: 0.4x / 0.1x | 64: 0.4x / 0.1x |
+| random | 1,000 | 256 | 64: 0.5x / 0.1x | not reached (needs 79) | not reached (needs 112) |
+| random | 10,000 | 64 | 64: 0.3x / 0.1x | 64: 0.3x / 0.1x | 64: 0.3x / 0.1x |
+| random | 10,000 | 256 | not reached (needs 120) | not reached (needs 148) | not reached (needs 194) |
+| random | 10,000 | 1024 | not reached (needs 206) | not reached (needs 286) | not reached (needs 456) |
+| random | 100,000 | 64 | 64: 0.2x / 0.1x | 64: 0.2x / 0.1x | 64: 0.2x / 0.1x |
+| random | 100,000 | 256 | not reached (needs 155) | not reached (needs 186) | not reached (needs 230) |
+| random | 100,000 | 1024 | not reached (needs 508) | not reached (needs 644) | not reached (needs 837) |
+
+**Result 3: build time and memory.** Memory depends only on N and nlist; cell sizes are
+min / median / max vectors per cell.
+
+| N | nlist | trained on | cells, clustered | cells, random | build s, clustered / random | IVF MB | over brute force |
+|---:|---:|---:|---|---|---:|---:|---:|
+| 1,000 | 64 | 1,000 | 7 / 13 / 86 | 1 / 11 / 67 | 0.01 / 0.01 | 0.69 | 7.8% |
+| 1,000 | 256 | 1,000 | 1 / 3 / 14 | 1 / 2 / 29 | 0.03 / 0.03 | 0.79 | 23.6% |
+| 10,000 | 64 | 10,000 | 87 / 110 / 468 | 9 / 160 / 206 | 0.07 / 0.11 | 6.37 | 3.1% |
+| 10,000 | 256 | 10,000 | 2 / 38 / 120 | 1 / 38 / 103 | 0.27 / 0.34 | 6.47 | 4.8% |
+| 10,000 | 1024 | 10,000 | 1 / 8 / 59 | 1 / 5 / 82 | 0.89 / 1.13 | 6.87 | 11.3% |
+| 100,000 | 64 | 16,384 | 928 / 1,022 / 5,989 | 1,291 / 1,568 / 1,787 | 0.18 / 0.27 | 65.68 | 2.6% |
+| 100,000 | 256 | 65,536 | 3 / 365 / 1,027 | 225 / 392 / 452 | 2.50 / 3.15 | 65.78 | 2.7% |
+| 100,000 | 1024 | 100,000 | 1 / 96 / 262 | 1 / 102 / 146 | 15.04 / 14.80 | 66.18 | 3.3% |
+
+![Recall@10 against single-query QPS, one curve per nlist](benchmarks/plots/ivf_sweep.png)
+
+![Recall@10 against batched QPS](benchmarks/plots/ivf_sweep_batch.png)
+
+![Build time and memory against nlist](benchmarks/plots/ivf_build.png)
+
+**Predictions made before the run, and what happened.** Predictions 1-11 are from the step 14
+lesson; 12 was added before the run, when the plan was approved.
+
+| # | prediction | result | verdict |
+|---:|---|---|---|
+| 1 | Clustered curves bend sharply (a knee); random ones rise slowly with no knee. | Clustered 100K, nlist 256: recall 0.546, 0.877, 1.000 at nprobe 1, 2, 4; nprobe 8-64 add nothing while the time grows 14x (0.240 → 3.359 ms): the vertical drops at recall 1.0 in the plot. Random 100K, nlist 256: 0.035 → 0.610 over nprobe 1-64, x1.5-1.7 per doubling, still rising at 64. | right |
+| 2 | Latency has a floor of about 0.1 ms, even at nprobe 1. | The floor depends on nlist: 0.041 ms with 64 cells and 0.048 ms with 256 (at 1K), 0.091-0.107 ms with 1,024. Ranking the centroids is itself a small brute-force search: 1,024 centroids cost about what brute force over 1,000 vectors costs. | partly: only for nlist 1024 |
+| 3 | nlist 64 on clustered data: one or two probes give high recall, each scanning ~1,500 vectors (N / nlist). | Recall 1.000 at nprobe 1 at 10K and 100K (0.898 at 1K, where a cluster holds only ~10 points). But a query scans 2,253 vectors, not 1,562: k-means put 1-6 whole clusters into a cell (928-5,989 vectors), and a query is more likely to land in a big cell, because big cells hold more of the data the queries come from. Random cells are even (1,291-1,787) and scan 1,564, as predicted. | recall right, scan count wrong |
+| 4 | nlist 1024 on clustered data needs ~10-20 probes at ~98 vectors each. | 0.926 at nprobe 8, 1.000 at 16, scanning 1,577 vectors (98.6 per probe). | right |
+| 5 | A bigger nlist scans fewer vectors for the same recall, but needs more probes and costlier ranking. | At recall 1.000 on clustered 100K: 64/1 scans 2,253 (0.305 ms), 256/4 scans 1,630 (0.240 ms), 1024/16 scans 1,577 (0.285 ms). Once cells are smaller than a cluster (1,000 points), smaller cells barely reduce the scan (a query must open every cell holding its cluster), while ranking 1,024 centroids costs 4x ranking 256. On random 100K at recall ~0.35: 64/8 scans 12,510 (1.455 ms), 1024/64 scans 6,576 (0.803 ms). | right; the middle nlist wins on clustered data |
+| 6 | nlist 64 with nprobe 64 (every cell) at 100K is slower than brute force. | 12.4 ms (clustered) and 12.9 ms (random) against 2.75 ms: 4.5-4.7x slower. | right |
+| 7 | Build time grows faster than nlist until the sample reaches N: about 0.5, 5 and 25 s at 100K. | 0.18-0.27, 2.50-3.15 and 14.8-15.0 s. The ratios follow the k-means work m x nlist (1 : 16 : 100): x12-14 from 64 to 256 cells, x55-84 from 64 to 1,024. | shape right; measured times 40-65% below my guesses |
+| 8 | Memory: about 3% over brute force at 100K; nlist barely matters. | 2.6-3.3% at 100K. But 7.8% and 23.6% at 1K, and 11.3% at 10K with nlist 1024: the centroids (nlist x 128 x 4 B = 32-512 KB) are a fixed cost, negligible next to 64 MB of vectors, not next to 0.64 MB. | right at 100K only |
+| 9 | Brute force takes ~0.03 ms at 1K, so IVF loses at 1K whatever the settings. | Brute force takes 0.063-0.065 ms (see the baseline above). IVF wins single queries on clustered data: 1.4x at recall >= 0.90, 1.1x at >= 0.99. It loses batched (0.3-0.4x: brute force answers 1,000 queries with one matrix multiply, 123K QPS) and on random data (0.4-0.5x). | wrong for single queries on clustered data; right otherwise |
+| 10 | nlist 256 at 1K (~4 vectors per cell) shows what "too many cells" looks like. | Cells of 1-14 vectors gave low recall per probe (0.507 at nprobe 1) but made each probe almost free: it was the fastest setting for recall >= 0.95 and >= 0.99 on clustered 1K (36 and 74 vectors scanned). The harm shows on random data: 0.95 needs 79 of the 256 cells. | wrong on clustered data |
+| 11 | The speedup grows with N (brute force ∝ N, IVF ∝ √N at a fixed recall). | Clustered, recall >= 0.95: 1.2x → 2.8x → 11.5x single, 0.4x → 2.4x → 3.8x batched. From 10K to 100K brute force became 16.7x slower and the best IVF setting 4.1x (√10 ≈ 3.2). Random: no setting reaches 0.90 faster than brute force at any N. | right on clustered data; no speedup at all on random |
+| 12 | (Yours) At nlist 1024, nprobe 64 opens only 6% of the cells, so on random data some settings won't reach the target. | Random 100K, nlist 1024: 0.357 at nprobe 64; 0.90 / 0.95 / 0.99 need 508 / 644 / 837 probes (50-82% of the cells). nlist 256 misses all three targets at 10K and 100K too, and 0.95 / 0.99 at 1K. | right, and wider than nlist 1024 |
+
+**What it shows.**
+- **Why the curves bend.** Recall at nprobe p is the share of true neighbours whose cell is among
+  the p nearest centroids; each probe adds about the same cost. On clustered data the neighbours
+  sit in 1-4 cells, so recall saturates (the knee) and every further probe is wasted time. On
+  random data they are spread over most cells, so recall creeps up and IVF never beats brute force
+  at a useful recall: there is no structure to exploit (relative contrast 1.2-1.3, E3).
+- **Why a bigger nlist builds slower.** k-means costs about m x nlist x D per iteration, and
+  m = min(N, 256 x nlist) grows with nlist too, plus greedy seeding and assigning all N vectors.
+  nlist 1024 at 100K takes 15 s, 5-6x nlist 256, and is not faster at recall >= 0.95.
+- **Best settings, clustered 100K:** nlist 256-1024 at nprobe 4-16, 11.5-12.6x faster than brute
+  force single and 3.7-5.4x batched. The default nlist = √N (316 at 100K) lies in that range.
+- **At 100K, batched speedups are 2-3x smaller than single-query ones.** Brute force gains
+  3.6-3.8x from batching there (one matrix multiply), IVF only 1.2-1.5x at its best settings: it
+  batches the centroid ranking but still scans query by query. At 10K the two are about equal:
+  brute force gains only 2.2x, and in IVF's cheap queries the batched ranking is a large share.
+  At 1K brute force gains 8x and IVF cannot keep up.
+- **Scanning costs 4-5x brute force per vector**: in settings that scan thousands of vectors,
+  103-135 ns per scanned vector at 100K against 27.6 ns, and 58-92 ns against 16.5-17.1 ns at 10K
+  (step 13 found the same at nlist 316; small scans are dominated by the fixed cost). At the
+  best clustered setting (256/4) scanning is about 70% of the 0.240 ms; scanning at brute force's
+  per-vector cost would make it about 2x faster (an estimate from the marginal cost of 104 ns per
+  vector between nprobe 1 and 4, not a measurement).
+- **Small N: brute force is the simpler and, batched, the faster choice.** At 1K, IVF gains at
+  most 1.4x on single queries and loses 2.5-3x batched; at 10K it gains 2.4-3x on clustered data.
+
+**Measurement noise (three runs).** The tables above are from the third run. Run 1: brute force
+on clustered 10K measured 5,499 batched QPS, against 12,200-12,900 when remeasured four times:
+one of its 3 timed calls was slow. The script now times brute force with 10 calls. Run 2: swap
+was full (two browsers open) and the whole run slowed down. Brute force batched fell to 6,612 /
+7,145 QPS at 10K and 607 / 782 at 100K, IVF much less, so batched speedups looked up to ~2x better
+than they are. That run took 291 s of system time and 77M page faults; run 3, browsers closed,
+58 s and 6.5M. The likely cause: each batched brute-force call allocates fresh arrays of tens of
+MB (40 MB of distances at 10K, 89 MB per chunk of 223 queries at 100K), and NumPy asks the kernel
+for 2 MB "huge pages" for big arrays, which it only gets when memory is free (the same small
+script took 308,904 page faults with swap full and 31,430 after the browsers were closed; the
+huge-page explanation is not verified). Recall, cell sizes and memory were identical in all three
+runs (fixed seeds). Single-query IVF times in run 3 were 6% below run 1 for the median setting
+(1-16% for 80% of the settings), and the 100K builds 10-26% faster.
+
+**Limits.** Synthetic data: 100 clean clusters is a best case and random 128-D a worst case;
+real embeddings will fall in between (steps 30 and 39). One k-means seed per setting, l2 only,
+one machine, a batch of 1,000 queries. Coarse grid: nprobe in powers of two up to 64, three
+nlist values (nlist = √N = 316 at 100K was measured in step 13's Check). Quiet-machine timings
+still vary by about 5-15% between runs, single settings by more. The 4 slowest settings per
+dataset had one timed batched call.

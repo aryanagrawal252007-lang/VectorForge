@@ -14,7 +14,7 @@ searches; the real searches below confirm it at the nprobe values they measure.
 Same data as E3 (seed 0, 1,000 queries), so the ground truth comes from the cache.
 Run from the repository root:   python benchmarks/bench_ivf.py   (about 3 min)
 Writes benchmarks/results/ivf_nprobe.csv (measured rows) and ivf_recall_curve.csv.
-Step 14 extends this to nlist {64, 256, 1024} and to 1K/10K/100K, with plots.
+bench_ivf_sweep.py extends this to nlist {64, 256, 1024} and to 1K/10K/100K, with plots.
 """
 
 import os
