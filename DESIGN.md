@@ -448,3 +448,53 @@ nlist {64, 256, 1024} x nprobe {1-64} at 1K, 10K and 100K vectors.
 - **Speedups depend on how they are measured.** Batched, brute force does one matrix multiply and
   gains 3.6-3.8x at 100K while IVF gains 1.2-1.5x, so IVF's batched speedups are 2-3x smaller
   (3.7-5.4x). Both are reported.
+
+## HNSW graph storage and random levels (step 15)
+
+`vectorforge/indexes/hnsw_graph.py`: `level_multiplier(m)`, `draw_levels(rng, n, m_l)` and
+`LayeredGraph(m, capacity=1024)`, the structure HNSW (Hierarchical Navigable Small World) is built
+on. It holds neighbour lists only: no vectors, no distances. Node ids are 0, 1, 2, ... in insertion
+order, the same as VectorStore rows. Search (step 16) and choosing the links (step 17) come next.
+
+- **Why layers.** A greedy walk on a graph with only short links needs many hops to cross the
+  space. As in a skip list (a sorted list with sparser "express lanes" stacked on top), HNSW puts
+  every node on layer 0 and fewer and fewer nodes on the layers above. Links between those sparse
+  nodes are long, so a search crosses the space on the top layers and refines on layer 0.
+- **Random levels: `level = floor(-ln(U) x mL)`, U uniform in (0, 1], mL = 1 / ln M.**
+  P(level >= l) = P(U <= e^(-l / mL)) = M^-l, so layer l holds about N / M^l nodes and the top layer
+  is about log_M N. U is `1 - rng.random()`, never 0, because ln 0 = -inf. M must be at least 2,
+  because ln 1 = 0 would make mL infinite. Levels are drawn by the caller's seeded generator, so
+  the graph itself has no randomness.
+- **Check at 100K, seed 0:** layer sizes 100,000 / 6,227 / 402 / 32 / 2 at M = 16 (expected
+  100,000 / 6,250 / 391 / 24 / 1.5), ratios 16.1, 15.5, 12.6, 16. M = 8: 12,295 / 1,589 / 195 on
+  layers 1-3 (12,500 / 1,563 / 195); M = 32: 3,097 / 97 / 4 (3,125 / 98 / 3). Each size is a
+  binomial count, so small layers are noisy; the test allows 5 standard deviations per layer.
+- **2M links on layer 0, M above** (the paper's M_max0 = 2M). Layer 0 holds every node and does the
+  final, precise search; the upper layers only navigate.
+- **Entry point**: the first node to reach the highest level. A tie keeps the older node (as
+  hnswlib does), so the entry point changes only about log_M N times during a build.
+- **Layout: fixed-size int32 arrays.**
+  - Layer 0 is `links0`, shape (capacity, 2M), padded with -1, plus a count per node.
+  - Upper layers share one (rows, M) array: a node of level L owns L consecutive rows, from
+    `upper_start[node]`. A level-0 node (15 of 16 at M = 16) owns none.
+  - Arrays double when full, so `add_node` is O(1) amortised.
+  - Reading a list is one slice, returned as a read-only view (no copy on every hop).
+  - Arrays save as .npy files without pickle (step 20).
+- **Memory**: (8M + 16) B per node + (4M + 4) B per upper row, 1 / (M - 1) rows per node on average.
+  Measured at 100K: 85, 149 and 276 B per node for M = 8, 16 and 32. At M = 16 that adds 29% to a
+  128-D float32 vector (512 B); IVF adds 16 B.
+- **`set_neighbors` refuses edges that would break a search**: more than max_degree links, unknown
+  ids, self-loops, repeats, and above all a neighbour that does not live on that layer (a search on
+  layer 2 could otherwise step onto a node with no layer-2 list). A refused call changes nothing.
+  These checks cost O(M) per call; step 19 measures whether they matter.
+- *Not chosen:*
+  - Python lists of lists or dicts of sets: each id becomes a 28 B Python int plus an 8 B pointer
+    instead of 4 B, gathering neighbours' vectors is slow, and they cannot be saved as .npy.
+  - CSR (compressed sparse row: one array of all edges plus offsets): compact, but changing one
+    node's list means shifting everything after it.
+  - int64 ids: twice the memory; int32 covers 2.1 billion nodes.
+  - Levels chosen deterministically (for example every M-th node one layer up): they depend on
+    insertion order, which an unlucky or adversarial order can exploit. Random levels give the same
+    expected shape for any order.
+  - A single-layer graph (NSW): searches need many more hops, and some nodes grow into hubs with
+    very many links.
