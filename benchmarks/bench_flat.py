@@ -1,4 +1,4 @@
-"""Bench (step 9): the brute-force baseline (FlatIndex).
+"""Bench (step 9, run through the step 11 harness): the brute-force baseline (FlatIndex).
 
 Question: how fast is exact search as N and D grow, for each metric, and how much does
 answering a batch of queries in one matrix multiply help over one query at a time?
@@ -9,7 +9,6 @@ Writes benchmarks/results/flat.csv and benchmarks/plots/flat_qps.png.
 """
 
 import os
-import time
 
 # Pin BLAS to ONE thread before NumPy loads (it reads these once, at import). Fair against
 # single-threaded indexes and reproducible; thread scaling is its own experiment (step 23).
@@ -18,9 +17,10 @@ for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_var, "1")
 
 import matplotlib.pyplot as plt
-import numpy as np
-from common import PLOTS_DIR, RESULTS_DIR, machine_info, save_csv, time_ms
+from common import CACHE_DIR, PLOTS_DIR, RESULTS_DIR
 
+from vectorforge.datasets import make_random
+from vectorforge.evaluation import add_speedup, evaluate, machine_info, save_csv
 from vectorforge.indexes.flat import FlatIndex
 
 NS = [1_000, 10_000, 100_000]
@@ -32,45 +32,18 @@ BATCH_REPEATS = 20  # 5 gave one 2x outlier on this laptop; 20 averages out the 
 SEED = 0
 
 
-def single_query_times(index, queries):
-    """Time each query on its own (one search call each): per-query latency in ms."""
-    index.search(queries[0], K)  # warm-up
-    times = []
-    for q in queries:
-        start = time.perf_counter()
-        index.search(q, K)
-        times.append((time.perf_counter() - start) * 1e3)
-    return times
-
-
 def run():
-    rng = np.random.default_rng(SEED)
     rows = []
     for d in DS:
-        queries = rng.standard_normal((N_QUERIES, d), dtype=np.float32)
         for n in NS:
-            X = rng.standard_normal((n, d), dtype=np.float32)
             for metric in METRICS:
-                index = FlatIndex(d, metric)
-                start = time.perf_counter()
-                index.build(np.arange(n), X)
-                build_s = time.perf_counter() - start
-                memory_mb = n * (4 * d + 12) / 1e6  # vectors + id + ||x||^2 (dict not counted)
-
-                single = single_query_times(index, queries)
-                # Batch: one call for all queries; per-query time = call time / N_QUERIES.
-                batch = [t / N_QUERIES for t in
-                         time_ms(index.search_batch, queries, K, repeats=BATCH_REPEATS)]
-                for mode, times in (("single", single), ("batch", batch)):
-                    mean_ms = float(np.mean(times))
-                    rows.append({
-                        "n": n, "d": d, "metric": metric, "mode": mode, "k": K,
-                        "queries": N_QUERIES, "mean_ms": round(mean_ms, 5),
-                        "p95_ms": round(float(np.percentile(times, 95)), 5),
-                        "qps": round(1e3 / mean_ms, 1), "build_s": round(build_s, 4),
-                        "memory_mb": round(memory_mb, 2),
-                    })
-    return rows
+                ds = make_random(n, d, n_queries=N_QUERIES, metric=metric, seed=SEED)
+                row = evaluate("flat", FlatIndex(d, metric), ds, k=K,
+                               cache_dir=CACHE_DIR, batch_repeats=BATCH_REPEATS)
+                rows.append(row)
+                print(f"  N={n:>7,} D={d:>3} {metric:>6}: {row['mean_ms']:.3f} ms/query, "
+                      f"recall@10 {row['recall@10']:.3f}", flush=True)
+    return add_speedup(rows)
 
 
 def plot(rows, path, machine):
@@ -78,10 +51,10 @@ def plot(rows, path, machine):
     fig, axes = plt.subplots(1, len(DS), figsize=(14, 4.4), sharey=True)
     for ax, d in zip(axes, DS, strict=True):
         for metric in METRICS:
-            for mode, style in (("batch", "-o"), ("single", "--s")):
-                qps = [r["qps"] for r in rows
-                       if r["d"] == d and r["metric"] == metric and r["mode"] == mode]
-                ax.plot(NS, qps, style, color=colors[metric], label=f"{metric}, {mode}")
+            mine = [r for r in rows if r["dim"] == d and r["metric"] == metric]
+            for column, style, mode in (("batch_qps", "-o", "batch"), ("qps", "--s", "single")):
+                ax.plot(NS, [r[column] for r in mine], style, color=colors[metric],
+                        label=f"{metric}, {mode}")
         ax.set(xscale="log", yscale="log", title=f"D = {d}", xlabel="N (vectors stored)")
         ax.grid(True, which="both", alpha=0.3)
     axes[0].set_ylabel("queries per second (QPS)")
@@ -102,16 +75,15 @@ def main():
     save_csv(rows, RESULTS_DIR / "flat.csv")
     plot(rows, PLOTS_DIR / "flat_qps.png", machine)
 
-    by = {(r["n"], r["d"], r["metric"], r["mode"]): r for r in rows}
-    print(f"{'N':>8} {'D':>4} {'metric':>7} | {'single ms':>9} {'p95':>7} {'QPS':>8} | "
-          f"{'batch ms/q':>10} {'QPS':>9} | {'batch gain':>10} | {'build s':>7} {'MB':>6}")
+    print(f"\n{'N':>8} {'D':>4} {'metric':>7} | {'single ms':>9} {'p95':>7} {'QPS':>8} | "
+          f"{'batch QPS':>9} | {'batch gain':>10} | {'recall@10':>9} | {'build s':>7} {'MB':>6}")
     for d in DS:
         for n in NS:
-            for metric in METRICS:
-                s, b = by[(n, d, metric, "single")], by[(n, d, metric, "batch")]
-                print(f"{n:>8,} {d:>4} {metric:>7} | {s['mean_ms']:>9.4f} {s['p95_ms']:>7.3f} "
-                      f"{s['qps']:>8,.0f} | {b['mean_ms']:>10.4f} {b['qps']:>9,.0f} | "
-                      f"{b['qps'] / s['qps']:>9.1f}x | {s['build_s']:>7.3f} {s['memory_mb']:>6.1f}")
+            for r in (r for r in rows if r["n"] == n and r["dim"] == d):
+                print(f"{n:>8,} {d:>4} {r['metric']:>7} | {r['mean_ms']:>9.4f} "
+                      f"{r['p95_ms']:>7.3f} {r['qps']:>8,.0f} | {r['batch_qps']:>9,.0f} | "
+                      f"{r['batch_qps'] / r['qps']:>9.1f}x | {r['recall@10']:>9.3f} | "
+                      f"{r['build_s']:>7.3f} {r['memory_mb']:>6.1f}")
     print("\nWrote benchmarks/results/flat.csv and benchmarks/plots/flat_qps.png")
 
 

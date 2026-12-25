@@ -17,8 +17,9 @@ for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
 
 import matplotlib.pyplot as plt
 import numpy as np
-from common import PLOTS_DIR, RESULTS_DIR, machine_info, save_csv, time_ms
+from common import PLOTS_DIR, RESULTS_DIR
 
+from vectorforge.evaluation import machine_info, save_csv, time_ms
 from vectorforge.topk import topk
 
 NS = [1_000, 10_000, 100_000, 1_000_000]

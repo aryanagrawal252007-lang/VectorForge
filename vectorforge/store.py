@@ -1,5 +1,7 @@
 """In-memory storage for one collection: a growable float32 matrix plus id <-> row maps."""
 
+import sys
+
 import numpy as np
 from numpy.typing import ArrayLike
 
@@ -42,7 +44,8 @@ class VectorStore:
         add_batch of B     O(BD) amortised
         row_of, `in`       O(1) on average (hash table)
         memory             capacity x D x 4 B (up to 2x the rows actually stored)
-                           + 12 B per row (int64 id, float32 norm) + ~74 B per dict entry
+                           + 12 B per row (int64 id, float32 norm)
+                           + ~95-115 B per id for the dict (measured with tracemalloc)
     """
 
     def __init__(self, dim: int, metric: str = "l2", initial_capacity: int = 1024) -> None:
@@ -92,6 +95,16 @@ class VectorStore:
     def row_to_id(self) -> np.ndarray:
         """User id of every row, (N,) int64: `row_to_id[rows]` turns search results into ids."""
         return _read_only(self._row_to_id[: self._size])
+
+    @property
+    def nbytes(self) -> int:
+        """Memory held, in bytes: the three arrays at full capacity (spare rows are allocated
+        too) plus the id -> row dict, estimated as its hash table (sys.getsizeof) and two int
+        objects per entry (key and value, 32 B each once Python's allocator rounds 28 B up).
+        The estimate matched tracemalloc to within 1% at 10K, 100K and 1M ids.
+        """
+        arrays = self._data.nbytes + self._sq_norms.nbytes + self._row_to_id.nbytes
+        return arrays + sys.getsizeof(self._id_to_row) + 64 * len(self._id_to_row)
 
     def __len__(self) -> int:
         return self._size

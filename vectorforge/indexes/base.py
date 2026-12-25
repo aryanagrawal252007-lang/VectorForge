@@ -50,6 +50,12 @@ class Index(ABC):
     def metric(self) -> str:
         """The distance used: "l2", "cosine" or "dot" (see vectorforge.metrics)."""
 
+    @property
+    @abstractmethod
+    def nbytes(self) -> int:
+        """Memory the index holds, in bytes (vectors, ids, and its own structures: lists,
+        graph, codes). Benchmarks report it to compare indexes, e.g. PQ vs Flat."""
+
     @abstractmethod
     def build(self, ids: ArrayLike, vectors: ArrayLike) -> None:
         """Replace the contents with these vectors (bulk load; approximate indexes train here)."""

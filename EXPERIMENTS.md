@@ -76,25 +76,28 @@ approximate index's speedup will be measured against these numbers.
 **Setup.** Gaussian random float32 vectors and 100 Gaussian queries, seed 0; N = 1K, 10K, 100K;
 D = 32, 128, 384; metrics l2, cosine, dot; k = 10. *Single*: 100 separate `search` calls, each
 timed. *Batch*: one `search_batch` call for all 100 queries, repeated 20 times, time per query =
-call time / 100. Build time and memory (vectors + ids + stored norms; the id dict, ~74 B per
-vector, is not counted) recorded too. Recall is 1.0 by construction. BLAS: 1 thread.
+call time / 100. Build time and memory (`index.nbytes`: vectors, ids, stored norms and the
+id dict) recorded too. BLAS: 1 thread. Since step 11 this runs through the evaluation harness,
+which also checks recall@1/10/100 against independently computed ground truth: 1.000 for all
+27 configurations. The table below is from that run (the first run, before the harness,
+differed by at most ~15%).
 
-**Command.** `python benchmarks/bench_flat.py` (about 40 s) →
+**Command.** `python benchmarks/bench_flat.py` (about 1 min) →
 `benchmarks/results/flat.csv`, `benchmarks/plots/flat_qps.png`.
 
 **Result** (metric l2; cosine and dot are within ~25% of these, mostly run-to-run noise; see CSV):
 
 | N | D | single query (ms) | batch (ms / query) | single QPS | batch QPS | batch gain | memory |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 1,000 | 32 | 0.106 | 0.013 | 9,483 | 80,242 | 8.5× | 0.1 MB |
-| 10,000 | 32 | 0.182 | 0.076 | 5,495 | 13,175 | 2.4× | 1.4 MB |
-| 100,000 | 32 | 1.78 | 1.03 | 562 | 973 | 1.7× | 14 MB |
-| 1,000 | 128 | 0.113 | 0.015 | 8,821 | 66,448 | 7.5× | 0.5 MB |
-| 10,000 | 128 | 0.321 | 0.109 | 3,115 | 9,198 | 3.0× | 5.2 MB |
-| 100,000 | 128 | 4.62 | 1.16 | 216 | 861 | 4.0× | 52 MB |
-| 1,000 | 384 | 0.165 | 0.024 | 6,056 | 42,485 | 7.0× | 1.6 MB |
-| 10,000 | 384 | 0.951 | 0.196 | 1,051 | 5,091 | 4.8× | 15.5 MB |
-| 100,000 | 384 | 11.27 | 2.17 | 89 | 460 | 5.2× | 155 MB |
+| 1,000 | 32 | 0.105 | 0.012 | 9,484 | 86,750 | 9.1× | 0.2 MB |
+| 10,000 | 32 | 0.201 | 0.087 | 4,965 | 11,480 | 2.3× | 2.3 MB |
+| 100,000 | 32 | 1.24 | 0.87 | 808 | 1,149 | 1.4× | 26 MB |
+| 1,000 | 128 | 0.112 | 0.015 | 8,949 | 66,436 | 7.4× | 0.6 MB |
+| 10,000 | 128 | 0.330 | 0.111 | 3,031 | 9,024 | 3.0× | 6.2 MB |
+| 100,000 | 128 | 4.00 | 1.18 | 250 | 848 | 3.4× | 64 MB |
+| 1,000 | 384 | 0.165 | 0.024 | 6,074 | 41,392 | 6.8× | 1.7 MB |
+| 10,000 | 384 | 0.835 | 0.193 | 1,198 | 5,189 | 4.3× | 16 MB |
+| 100,000 | 384 | 11.43 | 2.11 | 87 | 474 | 5.4× | 166 MB |
 
 Build (a copy into the store plus norms) took at most 0.2 s (100K × 384).
 
@@ -118,17 +121,66 @@ Build (a copy into the store plus norms) took at most 0.2 s (100K × 384).
 
 **What it shows.**
 - **Cost grows linearly with N × D once the data is large.** At D = 384, 10K → 100K vectors made a
-  single query 11.9x slower; at N = 100K, D 128 → 384 made it 2.4x slower. A single query at
-  100K × 384 reads 155 MB in 11 ms (≈14 GB/s): it is limited by memory bandwidth, not arithmetic.
+  single query 13.7x slower; at N = 100K, D 128 → 384 made it 2.9x slower. A single query at
+  100K × 384 reads 154 MB of vectors in 11.4 ms (≈13 GB/s): it is limited by memory bandwidth,
+  not arithmetic.
 - **Small N has a floor of ~0.1 ms per single query**: Python plus about 20 small NumPy calls,
   whatever the data size. Batching shares that cost, so batches win most at N = 1K (7-10x).
 - **Batching helps most when D is large**: one matrix multiply reuses each stored vector for all
-  100 queries (5.2x at 100K × 384). At D = 32 the O(N) top-K per query dominates and batching
-  cannot share it (1.7x at 100K × 32).
+  100 queries (5.4x at 100K × 384). At D = 32 the O(N) top-K per query dominates and batching
+  cannot share it (1.4x at 100K × 32).
 - **The metric hardly matters**: all three are one matrix multiply plus cheap elementwise work.
-- **The bar to beat**: at 100K × 128, 216 queries/s one at a time and 861 batched; at 100K × 384,
-  89 and 460. An approximate index is only worth it if it is much faster at high recall.
+- **The bar to beat**: at 100K × 128, 250 queries/s one at a time and 848 batched; at 100K × 384,
+  87 and 474. An approximate index is only worth it if it is much faster at high recall.
 
 **Limits.** Random Gaussian data has no structure (worst case for approximate indexes later,
 irrelevant to brute-force cost). One machine, one BLAS thread. Laptop background load causes p95
-spikes (dot at 100K × 128: p95 10.6 ms against a 5.2 ms mean). The batch size is fixed at 100.
+spikes (first run, dot at 100K × 128: p95 10.6 ms against a 5.2 ms mean). The batch size is fixed at 100.
+
+## E3. The evaluation harness on random vs clustered data (step 11)
+
+**Question.** (1) Through the new harness, does brute force find every true neighbour on both
+kinds of synthetic data? (2) What does caching ground truth save? (3) Is the clustered data
+really different from random data, in the way approximate indexes will care about?
+
+**Setup.** `make_random` (Gaussian) and `make_clustered` (100 Gaussian clusters, centres
+~ N(0, I), spread 0.5); N = 1K, 10K, 100K; D = 128; 1,000 fresh queries; l2; seed 0; k = 10.
+Ground truth: top 100 per query, from `metrics.distance` + a full stable sort, independent of
+FlatIndex. "Relative contrast" per query = median distance to all stored vectors / nearest
+distance (200 queries). BLAS: 1 thread.
+
+**Command.** `python benchmarks/bench_harness.py` (about 1 min) →
+`benchmarks/results/harness.csv`, `benchmarks/plots/harness_datasets.png`.
+
+**Result.**
+
+| data | N | recall@1 / @10 / @100 | mean ms | p95 ms | ground truth: compute | from cache | contrast |
+|---|---:|---|---:|---:|---:|---:|---:|
+| random | 1,000 | 1.000 / 1.000 / 1.000 | 0.156 | 0.300 | 0.10 s | 6.2 ms | 1.20 |
+| random | 10,000 | 1.000 / 1.000 / 1.000 | 0.368 | 0.495 | 1.46 s | 8.2 ms | 1.25 |
+| random | 100,000 | 1.000 / 1.000 / 1.000 | 3.96 | 4.30 | 14.98 s | 55.6 ms | 1.30 |
+| clustered | 1,000 | 1.000 / 1.000 / 1.000 | 0.114 | 0.124 | 0.08 s | 2.3 ms | 2.43 |
+| clustered | 10,000 | 1.000 / 1.000 / 1.000 | 0.385 | 1.014 | 1.12 s | 6.7 ms | 2.59 |
+| clustered | 100,000 | 1.000 / 1.000 / 1.000 | 4.51 | 5.01 | 14.77 s | 56.8 ms | 2.68 |
+
+![Relative contrast, latency and ground-truth time, random vs clustered](benchmarks/plots/harness_datasets.png)
+
+**What it shows.**
+- **The Check holds at scale**: recall 1.000 at every N, for @1, @10 and @100, on both kinds of
+  data, against a ground truth computed by a different code path. 8 deliberately broken copies
+  of the harness (unstable sort, wrong denominator, padding counted as a hit, ...) were each
+  caught by the tests.
+- **Caching pays for itself immediately**: 15 s vs 56 ms at 100K (270x). Most of the 15 s is the
+  full stable sort (1,000 x ~13 ms, as in E1). At 1M it would be several minutes per dataset, and
+  the IVF sweep (step 14) reuses one ground truth for every (nlist, nprobe) setting. The cached
+  time is mostly hashing the data for the key (51 MB at 100K).
+- **The clustered data has the structure approximate indexes exploit**: its nearest neighbour is
+  2.4-2.7x closer than a typical point, against 1.2-1.3x for random data; the distributions do not
+  overlap. On random data an index has nowhere to look first; on clustered data it does.
+- **Brute force is blind to that structure**: latency is the same on both (differences of
+  10-15% here are within run-to-run noise; E2 saw up to 25%). Any speed difference between the
+  two datasets later comes from the approximate index, not the data size.
+
+**Limits.** l2 only (all three metrics are checked in the tests and in E2). One clustered setting
+(100 clusters, spread 0.5): real embeddings are less cleanly separated, so recall on them will
+sit between these two cases. The 1K timings are sub-millisecond and the noisiest.

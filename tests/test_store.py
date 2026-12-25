@@ -167,3 +167,13 @@ def test_views_are_read_only_and_get_returns_a_copy(rng):
     v = store.get(0)
     v[:] = 0  # changing the copy...
     assert store.vectors[0].any()  # ...does not change the store
+
+
+def test_nbytes_counts_arrays_at_capacity_plus_the_id_dict():
+    store = VectorStore(4, initial_capacity=8)
+    empty = store.nbytes
+    assert empty >= 8 * (4 * 4 + 4 + 8)  # vectors + norm + id for 8 allocated rows
+    store.add_batch(np.arange(3), np.ones((3, 4)))
+    assert store.nbytes > empty  # same arrays (capacity 8), but the dict grew
+    store.add_batch(np.arange(3, 20), np.ones((17, 4)))  # forces growth to capacity 20
+    assert store.nbytes >= 20 * (4 * 4 + 4 + 8) + 64 * 20

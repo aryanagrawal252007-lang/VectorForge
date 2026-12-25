@@ -133,8 +133,9 @@ is the single place where a metric becomes a score:
   would loop over chunks instead of one BLAS call).
 - **float32.** 1M x 384 MiniLM vectors = 1.54 GB (3.07 GB in float64); SIFT1M = 0.51 GB.
 - **User ids separate from rows.** Ids are non-negative integers chosen by the user; rows are
-  positions in the matrix. `id_to_row` is a dict (hash table, O(1) average lookup, ~74 B per entry
-  measured: 74 MB per 1M); `row_to_id` is an int64 array (8 MB per 1M) so K result rows become ids
+  positions in the matrix. `id_to_row` is a dict (hash table, O(1) average lookup, ~95-115 B per
+  entry including its key and value int objects: 106 MB per 1M, measured with tracemalloc in
+  step 11; an earlier note said 74 B); `row_to_id` is an int64 array (8 MB per 1M) so K result rows become ids
   in one NumPy step. Rows can move during compaction (step 21) without changing anyone's ids.
   -1 is reserved for "no result". Integer ids save as `.npy` without pickle (step 20); text keys
   can map to integer ids in the metadata table (step 22).
@@ -234,8 +235,8 @@ ascending; (N,) -> (k',), (Q, N) -> (Q, k'), k' = min(k, N).
   up to 15x slower on this laptop (1K x 384: 5.77 ms vs 0.39 ms with 4 threads) and would make
   brute force look like "more cores" rather than "a different algorithm" next to single-threaded
   Python indexes. Thread scaling is measured on purpose in step 23. (EXPERIMENTS.md E2.)
-- **Measured baseline** (E2): at 100K x 128, 216 queries/s one at a time and 861 batched; single
-  queries at 100K x 384 are memory-bound (155 MB read in 11 ms).
+- **Measured baseline** (E2): at 100K x 128, 250 queries/s one at a time and 848 batched; single
+  queries at 100K x 384 are memory-bound (154 MB of vectors read in 11.4 ms).
 
 ## Engine facade and first CLI command (step 10)
 
@@ -271,3 +272,48 @@ ascending; (N,) -> (k',), (Q, N) -> (Q, k'), k' = min(k, N).
   already, so adding `create`, `insert`, `info` (step 28) does not change how it is called.
 - **Known limit:** no saving yet, so the CLI rebuilds the index from the `.npy` file on every
   call (O(ND)). Step 20 adds save/load, after which `search` will open a saved index instead.
+
+## Evaluation harness (step 11)
+
+`vectorforge/datasets.py`: `Dataset`, `make_random`, `make_clustered`, `gaussian_mixture`.
+`vectorforge/evaluation.py`: `ground_truth`, `recall_at_k`, `latency_stats`, `time_queries`,
+`evaluate` (one row with `ROW_FIELDS`), `add_speedup`, `machine_info`, `save_csv`.
+
+- **In the package, not in `benchmarks/`**, so tests can check it and the CLI `bench` command
+  (step 28) can call it. `benchmarks/common.py` keeps only folder paths; plotting stays in the
+  scripts (matplotlib is not an engine dependency).
+- **A `Dataset` is vectors + queries + metric**, like the ann-benchmarks files
+  ("sift-128-euclidean"). Arrays are copied to float32 and made read-only, and the dataclass is
+  frozen, because cached ground truth must keep matching the data. Real datasets will be
+  `Dataset`s too (step 39).
+- **Two synthetic kinds.** Random Gaussian (no structure, worst case for approximate indexes)
+  and a Gaussian mixture: 100 centres ~ N(0, I), points = centre + spread * noise (spread 0.5).
+  Measured: the nearest neighbour is 2.4-2.7x closer than a typical point on clustered data,
+  1.2-1.3x on random (E3), so the two really differ. Queries are fresh samples, never copies
+  of stored vectors (a copy finds itself at distance 0 and inflates recall). Own generators:
+  sklearn's `make_blobs` is forbidden.
+- **Ground truth is computed independently of FlatIndex**: `metrics.distance` + a full stable
+  sort (ties: lower row first), in chunks of ~256 MiB. So "FlatIndex recall = 1.0" checks
+  FlatIndex against a second implementation, not against itself. Top 100 per query are kept,
+  enough for recall@1, @10 and @100.
+- **Ground truth is cached, keyed by a SHA-256 of the data bytes** (+ metric, k, shapes), in
+  `.cache/ground_truth/gt-<key>.npz` (git-ignored, no pickle). Measured: 15 s to compute at
+  100K x 128 for 1,000 queries, 56 ms to load. *Not chosen:* a key from parameters
+  ("clustered-n100000-seed0"), which would silently serve a stale answer after a generator
+  change. Writes go to a temporary file and are renamed (`os.replace` is atomic), so an
+  interrupted run cannot leave a truncated file that later runs would trust.
+- **Recall@K = |true top-K ∩ found top-K| / K**, mean over queries, order ignored. It counts
+  how many *true* ids were found, so an index returning one id twice cannot score above 1;
+  padding (-1) is never a hit; when N < K the denominator is N. Broadcast comparison,
+  O(Q K^2). *Limitation:* an exact tie at the K-th place can mark an equally good answer as a
+  miss (rare with float data).
+- **Each recall@K comes from its own search with that K**: an approximate index asked for 100
+  neighbours explores more, so its first 10 would flatter recall@10.
+- **Latency = one query at a time with `time.perf_counter`** after a warm-up; mean and p95
+  (a mean hides a slow tail: 90 queries at 1 ms + 10 at 10 ms give mean 1.9 ms, p95 10 ms).
+  Batch QPS is reported separately. Speedup = brute-force mean latency / index mean latency,
+  same dataset, metric and k, and is only quoted next to recall.
+- **`nbytes` is part of the `Index` interface**: memory each index holds, for the memory vs
+  recall plots. FlatIndex reports its store: arrays at full capacity plus the id dict,
+  estimated as `sys.getsizeof(dict)` + 64 B per entry (two int objects, 28 B each, rounded up
+  to 32 B by Python's allocator); within 1% of tracemalloc at 10K, 100K and 1M ids.

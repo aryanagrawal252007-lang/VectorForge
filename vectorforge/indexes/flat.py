@@ -29,7 +29,7 @@ class FlatIndex(Index):
         build, add          O(ND)
         search              O(ND) for distances (one BLAS call) + O(N + k log k) for top-k
         search_batch of Q   O(QND), in chunks of queries so working memory stays ~256 MiB
-        memory              the store: N x D x 4 bytes + 12 bytes per vector
+        memory              the store: N x D x 4 B + 12 B per vector + ~100 B per id (dict)
     """
 
     def __init__(self, dim: int, metric: str = "l2") -> None:
@@ -45,6 +45,10 @@ class FlatIndex(Index):
 
     def __len__(self) -> int:
         return len(self._store)
+
+    @property
+    def nbytes(self) -> int:
+        return self._store.nbytes
 
     # --- building ----------------------------------------------------------------------
 
