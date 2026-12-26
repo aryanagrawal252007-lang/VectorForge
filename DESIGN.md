@@ -498,3 +498,62 @@ order, the same as VectorStore rows. Search (step 16) and choosing the links (st
     expected shape for any order.
   - A single-layer graph (NSW): searches need many more hops, and some nodes grow into hubs with
     very many links.
+
+## HNSW layer search (step 16)
+
+`vectorforge/indexes/hnsw.py`: `search_layer(graph, distances, entry_points, ef, layer, *,
+trace=None)` returns the ef nodes nearest to the query that a walk on one layer finds, nearest
+first, as (int64 node ids, float32 distances). It is the HNSW paper's Algorithm 2, and every HNSW
+operation uses it: going down the upper layers (ef = 1), the final search on layer 0
+(ef = ef_search) and finding a new node's neighbours (ef = ef_construction).
+
+- **Beam search, not greedy search.** Greedy search moves to the closest neighbour while it
+  improves and stops at the first local minimum. search_layer keeps the ef best nodes found so far
+  (the beam) and keeps expanding the nearest unexpanded candidate, so a node a little worse than
+  the best still gets expanded and can lead around a local minimum. With ef = 1 it is greedy
+  search. Shown by the Check graph (6 nodes, query (0, 0), entry E): ef = 1 stops at T (distance
+  8), a local minimum; ef = 2 also expands B (13), reaches N (2) and returns the true two nearest,
+  for 6 distances instead of 4.
+- **Two heaps and a visited set** (`heapq`, which has only min-heaps):
+  - candidates C: a min-heap of (distance, node), so the nearest unexpanded node comes out first;
+  - results W: at most ef nodes stored as (-distance, -node), so its top is the worst of the best,
+    needed to admit a node and to decide when to stop. When W is full, `heapreplace` drops the
+    worst and adds the new node in one sift: O(log ef);
+  - visited: each node is scored once, and the walk ends although the graph has cycles. A refused
+    neighbour is still marked visited.
+  A node pushed out of W can stay in C, and an expanded node can stay in W.
+- **The stop rule is a bet.** Once the nearest candidate is farther than the worst result, every
+  other candidate is farther still, and a far node's neighbours are usually far too, so the search
+  stops. A long edge could still lead somewhere close: this is one reason recall is below 1, and
+  why a larger ef raises it. The comparison is strict, so a candidate that is itself the worst
+  result is still expanded.
+- **Every comparison is on (distance, node).** Equal distances go to the lower node, as in
+  FlatIndex, so results never depend on the order of a neighbour list. A test reverses a list and
+  gets the same answer; dropping the node from the comparison fails it.
+- **What a search returns is exactly the ef nearest of the nodes it visited.** A node refused
+  when W was full is worse than every node W will end with, because W's worst only improves.
+  Tested on random graphs against a direct sort of the visited nodes.
+- **Distances come from a function**, `distances(ids) -> (len(ids),)`. The search holds no vectors
+  and knows no metric: the index passes a function over its VectorStore, tests pass hand-made
+  distances, and l2, cosine and dot all work the same way. All unvisited neighbours of an expanded
+  node are scored in one call (one gather of their rows), and the values become Python floats,
+  which the heaps compare faster than NumPy scalars. A result of the wrong shape, such as
+  `store_distances`' (1, n), is refused.
+- **Entry points**: repeats are dropped; with more than ef, the best ef start W. Each must live on
+  the layer searched.
+- **`trace`**: an optional list that gets one `SearchStep(node, stopped, candidates, results)` per
+  turn. The Check compares it with the hand-worked tables. Without it, the cost is one `if` per
+  turn.
+- **Complexity** (v nodes visited): O(v x D) for the distances, O(v log v) for the heaps; memory
+  O(v) for the visited set and C, O(ef) for W.
+- **Tests that catch mistakes**: five deliberate bugs (a stop rule using `>=`, ties ignored, W
+  never dropping its worst, the wrong sign on the node, no trim to ef) each make tests fail.
+- *Not chosen:*
+  - greedy search on every layer: it stops at local minima. HNSW uses ef = 1 only above layer 0,
+    where it only needs a good starting point;
+  - a sorted list for W (`bisect.insort`): O(ef) per insert against O(log ef);
+  - one heap for C and W: a binary heap gives cheap access to its smallest or its largest item,
+    not both;
+  - a NumPy boolean visited array of size N: clearing it costs O(N) per search (1 MB at 1M nodes),
+    a set costs O(v). hnswlib reuses an array of per-search tags so nothing is cleared; a
+    candidate for step 19.
