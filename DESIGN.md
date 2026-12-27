@@ -557,3 +557,70 @@ operation uses it: going down the upper layers (ef = 1), the final search on lay
   - a NumPy boolean visited array of size N: clearing it costs O(N) per search (1 MB at 1M nodes),
     a set costs O(v). hnswlib reuses an array of per-search tags so nothing is cleared; a
     candidate for step 19.
+
+## HNSW insertion and neighbour selection (step 17)
+
+`vectorforge/indexes/hnsw.py`: `HNSWIndex(dim, metric="l2", m=16, ef_construction=100,
+ef_search=50, *, selection="heuristic", seed=0)`, with the rules `select_heuristic` and
+`select_simple`. `LayeredGraph` gained `nodes_on`, `degrees` and `reachable` (a breadth-first
+search, BFS). Measured in E6.
+
+- **Insertion (the paper's Algorithm 1).** A new vector gets a random level. A greedy walk
+  (ef = 1) through the layers above it finds a start. On each of its own layers, a search with
+  ef_construction finds candidates, up to M become its links, and all candidates start the search
+  one layer down.
+- **Links go both ways.** A new node can only choose older nodes; without a link back, no walk
+  could go from an old node to a newer one.
+- **A list that overflows is cut back** (limit 2M on layer 0, M above) with the same selection
+  rule, seen from the node that owns the list. The new link may be the one dropped.
+- **The heuristic (Algorithm 4), the default:** going nearest first, keep candidate e only if
+  d(e, r) >= d(e, q) for every neighbour r already kept. Otherwise r already covers that
+  direction. Example, q = (0, 0), M = 2: from a (2, 0), b (2, 1), c (3, 0), w (-3, 1) it keeps a and
+  w, one link each way; the 2 nearest are a and b, both east.
+- **Search (Algorithm 5)**: greedy down to layer 1, then layer 0 with ef = max(ef_search, k).
+  `ef_search` can be changed without rebuilding, like IVF's nprobe.
+
+**Why the heuristic is the default (E6, one seed):** on clustered 10K it reaches recall@10 0.943 at
+ef_search 10 against 0.781, and 1.000 at 40 against 0.878. It is not better everywhere: on random
+data simple is ahead up to ef_search 40, and only partly because its lists are longer.
+
+**The heuristic does not guarantee connectivity.** It makes links between clusters more likely; it
+does not make every node reachable. Three things can go wrong, all measured on 10K vectors (E6):
+
+1. **The other cluster may not be among the ef_construction candidates.** The rule can only keep
+   what the search offers. With 10 clusters of ~1,000 vectors, all 100 candidates came from the
+   node's own cluster in 5,000 of the last 5,000 insertions, and only 0.6% of layer-0 links lead to
+   another cluster. With 100 clusters of ~100 vectors it was 7.9% of insertions and 29% of links.
+2. **The list may fill up first.** Selection stops at M links, before the farther candidates are
+   looked at: 6% of insertions with 100 clusters, 30% with 10 clusters, 42% on random data.
+3. **Shrinking leaves one-way links.** A node keeps its own links, but every node it links to may
+   later drop the link back. Then nothing points to it and no walk can arrive.
+
+Nodes BFS misses with the heuristic, from the entry point (seed 0, M = 16, ef_construction = 100):
+
+| Data | Layer 0 | Layer 1 |
+|---|---:|---:|
+| clustered 1K, 100 clusters | 0 of 1,000 | 0 of 60 |
+| clustered 10K, 100 clusters | 0 of 10,000 | 0 of 619 |
+| clustered 10K, 10 clusters | **20** of 10,000 | 0 of 619 |
+| random 10K | **43** of 10,000 | **9** of 619 |
+
+All 63 missed on layer 0 have no incoming link at all (reason 3). The heuristic had left them few
+links of their own (1.4 and 2.6 on average), so few nodes ever linked back. **No ef_search finds
+them, not even a search for their own exact vector.** On random data none of the 43 was a true
+top-10 neighbour of any of the 1,000 queries, so recall@10 does not show the problem. Simple
+selection misses nodes too: 39, 14 and 102 on layer 0 of the three 10K datasets.
+
+**Not fixed in this step.** Possible repairs: refuse to drop a node's last incoming link, or link
+unreachable nodes again after a build. Step 21 needs neighbour repair for deletes anyway.
+`graph.reachable(0)` finds the affected nodes today. The reachability test passes on its data,
+which was fixed before the first run; it is a regression check, not a proof.
+
+- *Not chosen:*
+  - keepPrunedConnections (refill lists up to M with rejected candidates): less varied links.
+    Untested here; it might also reduce the missed nodes, by giving them more links back;
+  - extendCandidates (also offer the candidates' neighbours): the paper suggests it for extremely
+    clustered data, which is reason 1; it costs many more distances;
+  - one entry point per layer while inserting (hnswlib): we pass all candidates down, as the paper
+    does;
+  - an exact nearest-neighbour graph: O(N^2) to build, and its links stay inside clusters.

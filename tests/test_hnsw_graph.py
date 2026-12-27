@@ -336,3 +336,55 @@ def test_memory_per_node_at_100k_and_m_16():
     for level in draw_levels(np.random.default_rng(0), n, level_multiplier(m)):
         graph.add_node(level)
     assert 140 <= graph.nbytes / n <= 155  # (8M + 16) = 144 B + ~4.5 B of upper rows
+
+
+# --- nodes per layer, degrees and reachability (BFS) --------------------------------------
+
+
+def test_nodes_on_and_degrees_follow_the_layers():
+    graph = lesson_graph()
+    assert graph.nodes_on(0).tolist() == list(range(8))
+    assert graph.nodes_on(1).tolist() == [2, 5, 7]  # C, F, H
+    assert graph.nodes_on(2).tolist() == [5]
+    assert graph.degrees(0).tolist() == [1, 2, 2, 2, 2, 2, 2, 1]  # the ends of the line have 1
+    assert graph.degrees(1).tolist() == [1, 2, 1]
+    assert graph.degrees(2).tolist() == [0]
+    assert graph.nodes_on(3).size == 0 and graph.degrees(3).size == 0
+
+
+def test_reachable_walks_every_layer_from_the_entry_point():
+    graph = lesson_graph()
+    assert graph.reachable(0).tolist() == list(range(8))
+    assert graph.reachable(1).tolist() == [2, 5, 7]
+    assert graph.reachable(2).tolist() == [5]
+
+
+def test_reachable_follows_links_one_way_only():
+    graph = LayeredGraph(m=2)
+    for _ in range(4):
+        graph.add_node(0)
+    graph.set_neighbors(0, 0, [1])
+    graph.set_neighbors(1, 0, [2])  # 0 -> 1 -> 2, and nothing points back; 3 is alone
+    assert graph.reachable(0, start=0).tolist() == [0, 1, 2]
+    assert graph.reachable(0, start=2).tolist() == [2]
+    assert graph.reachable(0, start=3).tolist() == [3]
+
+
+def test_reachable_misses_a_disconnected_part():
+    graph = LayeredGraph(m=2)
+    for _ in range(5):
+        graph.add_node(0)
+    for a, b in [(0, 1), (1, 2), (3, 4)]:  # two islands: {0, 1, 2} and {3, 4}
+        graph.set_neighbors(a, 0, [*graph.neighbors(a, 0).tolist(), b])
+        graph.set_neighbors(b, 0, [*graph.neighbors(b, 0).tolist(), a])
+    assert graph.reachable(0).tolist() == [0, 1, 2]  # entry point 0: the island {3, 4} is lost
+    assert graph.reachable(0, start=4).tolist() == [3, 4]
+
+
+def test_reachable_on_an_empty_graph_and_bad_starts():
+    assert LayeredGraph(m=2).reachable(0).size == 0
+    graph = lesson_graph()
+    with pytest.raises(IndexError):
+        graph.reachable(0, start=8)
+    with pytest.raises(ValueError, match="not on layer 1"):
+        graph.reachable(1, start=0)

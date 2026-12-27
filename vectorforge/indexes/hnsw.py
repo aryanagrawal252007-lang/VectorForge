@@ -1,18 +1,31 @@
-"""HNSW search on a LayeredGraph.
+"""HNSWIndex: approximate search by walking a layered graph (arXiv:1603.09320).
 
 search_layer is the one routine every HNSW operation uses: going down through the upper layers
 (ef = 1), the final search on layer 0 (ef = ef_search) and, when a node is inserted, the search
-for its neighbours (ef = ef_construction).
+for its neighbours (ef = ef_construction). select_simple and select_heuristic choose a node's
+links from those candidates.
 """
 
 import heapq
 from collections.abc import Callable
-from typing import NamedTuple
+from pathlib import Path
+from typing import NamedTuple, Self
 
 import numpy as np
 from numpy.typing import ArrayLike
 
-from vectorforge.indexes.hnsw_graph import LayeredGraph, _check_int
+from vectorforge.indexes.base import MISSING_ID, Index
+from vectorforge.indexes.flat import store_distances
+from vectorforge.indexes.hnsw_graph import (
+    EMPTY,
+    LayeredGraph,
+    _check_int,
+    draw_levels,
+    level_multiplier,
+)
+from vectorforge.store import VectorStore
+
+SELECTIONS = ("heuristic", "simple")
 
 Pair = tuple[float, int]  # (distance, node): the order every comparison in the search uses
 
@@ -124,3 +137,272 @@ def search_layer(
     ids = np.array([node for _, node in found], dtype=np.int64)
     dists = np.array([d for d, _ in found], dtype=np.float32)
     return ids, dists
+
+
+# --- choosing a node's links -------------------------------------------------------------
+
+
+def select_simple(dists: np.ndarray, m: int) -> np.ndarray:
+    """Positions of the m nearest candidates (the paper's Algorithm 3).
+
+    Candidates arrive sorted nearest first (as search_layer returns them), so these are the
+    first m positions.
+    """
+    return np.arange(min(m, len(dists)), dtype=np.int64)
+
+
+def select_heuristic(dists: np.ndarray, pair: np.ndarray, m: int) -> np.ndarray:
+    """Positions of the candidates the HNSW heuristic keeps (Algorithm 4), nearest first.
+
+    dists[i] = d(q, candidate i), sorted ascending; pair[i, j] = d(candidate i, candidate j).
+    Going nearest first, a candidate e is kept only if it is at least as close to q as to
+    every candidate already kept: d(e, r) >= d(e, q) for each kept r. Otherwise r lies between
+    q and e (r is nearer q, and nearer e than q is), and a search that reaches r can go on to
+    e from there. So the links spread over different directions instead of crowding into the
+    nearest clump, and a link towards another cluster is kept more often than by
+    select_simple. It can keep fewer than m. O(C x m) comparisons for C candidates.
+    """
+    kept: list[int] = []
+    for i in range(len(dists)):
+        if len(kept) == m:
+            break
+        if not kept or bool((pair[i, kept] >= dists[i]).all()):
+            kept.append(i)
+    return np.array(kept, dtype=np.int64)
+
+
+# --- the index ---------------------------------------------------------------------------
+
+
+class HNSWIndex(Index):
+    """Hierarchical Navigable Small World graph: find neighbours by walking a layered graph.
+
+    Build (the paper's Algorithm 1): vectors are inserted one at a time, in row order. Each
+    gets a random level (step 15). A greedy walk (ef = 1) through the layers above that level
+    finds a starting point; then, on each of its own layers, search_layer with
+    ef_construction finds candidates, M of them become its links, and each chosen node links
+    back. A list that overflows (2M on layer 0, M above) is cut back with the same rule, from
+    that node's point of view, which can leave the new link one-way.
+
+    `selection` chooses the links:
+      heuristic   keep a candidate only if it is closer to the new node than to every link
+                  already kept (select_heuristic). Links spread over directions, so links
+                  between clusters survive more often. More often is not always: nothing
+                  guarantees that every node can be reached (DESIGN.md, step 17).
+      simple      the M nearest candidates (select_simple), kept for comparison.
+
+    Search (Algorithm 5): greedy from the entry point down to layer 1, then search_layer on
+    layer 0 with ef = max(ef_search, k), and the k nearest of those. ef_search trades recall
+    for speed; it can be changed without rebuilding, or passed per call.
+
+    Graph nodes are the VectorStore's rows; results are mapped back to the user's ids. The
+    graph depends on the insertion order and the seed (the levels): the same data, order and
+    seed always give the same graph.
+
+    Complexity (N vectors, D dimensions, M links, v nodes visited by one search_layer):
+        insert   on each of its layers: search_layer with ef_construction (v x D), the
+                 heuristic's ef_c x ef_c distance matrix, and up to M links back, each of
+                 which may shrink a list ((2M)^2 x D)
+        build    N inserts; the paper reports O(N log N) in total
+        search   one greedy search_layer per upper layer + one with ef_search on layer 0
+        memory   the store + the graph: (8M + 16) B per node plus upper rows, ~149 B at M = 16
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        metric: str = "l2",
+        m: int = 16,
+        ef_construction: int = 100,
+        ef_search: int = 50,
+        *,
+        selection: str = "heuristic",
+        seed: int = 0,
+    ) -> None:
+        """ef_construction must be at least M: fewer candidates than M cannot give M links."""
+        _check_int("M", m, 2)
+        _check_int("ef_construction", ef_construction, m)
+        _check_int("ef_search", ef_search, 1)
+        if selection not in SELECTIONS:
+            raise ValueError(f"selection must be one of {SELECTIONS}, got {selection!r}")
+        self._store = VectorStore(dim, metric)  # also validates dim and metric
+        self._m = int(m)
+        self._m_l = level_multiplier(m)
+        self._ef_construction = int(ef_construction)
+        self._ef_search = int(ef_search)
+        self._selection = selection
+        self._seed = seed
+        self._rng = np.random.default_rng(seed)
+        self._graph = LayeredGraph(self._m)
+
+    # --- read-only information -----------------------------------------------------
+
+    @property
+    def dim(self) -> int:
+        return self._store.dim
+
+    @property
+    def metric(self) -> str:
+        return self._store.metric
+
+    def __len__(self) -> int:
+        return len(self._store)
+
+    @property
+    def nbytes(self) -> int:
+        return self._store.nbytes + self._graph.nbytes
+
+    @property
+    def m(self) -> int:
+        return self._m
+
+    @property
+    def ef_construction(self) -> int:
+        return self._ef_construction
+
+    @property
+    def selection(self) -> str:
+        return self._selection
+
+    @property
+    def graph(self) -> LayeredGraph:
+        """The graph itself, for inspection (layer sizes, degrees, reachability). Read only:
+        changing its lists by hand would desynchronise it from the store."""
+        return self._graph
+
+    @property
+    def ef_search(self) -> int:
+        """Beam width of a search on layer 0. Change it freely: no rebuild needed."""
+        return self._ef_search
+
+    @ef_search.setter
+    def ef_search(self, value: int) -> None:
+        _check_int("ef_search", value, 1)
+        self._ef_search = int(value)
+
+    # --- building ----------------------------------------------------------------------
+
+    def build(self, ids: ArrayLike, vectors: ArrayLike) -> None:
+        """Replace the contents with these vectors. Invalid data keeps the old index."""
+        store = VectorStore(self.dim, self.metric)
+        rows = store.add_batch(ids, vectors)  # validates everything first; normalises for cosine
+        self._store = store
+        self._graph = LayeredGraph(self._m, capacity=max(1, len(rows)))
+        self._rng = np.random.default_rng(self._seed)  # the same seed rebuilds the same graph
+        self._insert_rows(rows)
+
+    def add(self, ids: ArrayLike, vectors: ArrayLike) -> None:
+        """Insert more vectors into the existing graph (HNSW is built by insertion anyway)."""
+        self._insert_rows(self._store.add_batch(ids, vectors))  # validates; all-or-nothing
+
+    def _insert_rows(self, rows: np.ndarray) -> None:
+        levels = draw_levels(self._rng, len(rows), self._m_l)
+        for row, level in zip(rows.tolist(), levels.tolist(), strict=True):
+            self._insert(row, level)
+
+    def _insert(self, row: int, level: int) -> None:
+        """Algorithm 1: link the vector stored in `row` into the graph on layers 0..level."""
+        graph = self._graph
+        entry, top = graph.entry_point, graph.max_level  # before add_node can change them
+        node = graph.add_node(level)
+        if node != row:
+            raise RuntimeError(f"graph node {node} and store row {row} are out of step")
+        if entry == EMPTY:
+            return  # the first node: nothing to link to yet
+        distances = self._distances_to(self._store.vectors[row])
+        ep = np.array([entry])
+        for layer in range(top, level, -1):  # above the new node's level: only find a start
+            ep = search_layer(graph, distances, ep, 1, layer)[0]
+        for layer in range(min(top, level), -1, -1):  # its own layers: connect it
+            cand, cand_d = search_layer(graph, distances, ep, self._ef_construction, layer)
+            chosen = cand[self._select(cand, cand_d, self._m)]
+            graph.set_neighbors(node, layer, chosen)
+            for e in chosen.tolist():
+                self._link_back(e, node, layer)
+            ep = cand  # all candidates start the search one layer down
+
+    def _link_back(self, e: int, node: int, layer: int) -> None:
+        """Add `node` to e's list on `layer`; if that overflows, cut it back with the same rule."""
+        links = np.append(self._graph.neighbors(e, layer), node)
+        limit = self._graph.max_degree(layer)
+        if len(links) > limit:
+            X, sq_norms = self._store.vectors, self._store.sq_norms
+            d = store_distances(X[e][None, :], X[links], sq_norms[links], self.metric)[0]
+            order = np.lexsort((links, d))  # nearest first, ties to the lower node
+            links, d = links[order], d[order]
+            links = links[self._select(links, d, limit)]  # may drop `node`: then one-way
+        self._graph.set_neighbors(e, layer, links)
+
+    def _select(self, cand: np.ndarray, cand_d: np.ndarray, m: int) -> np.ndarray:
+        """Positions of the candidates to link to, by the index's selection rule."""
+        if self._selection == "simple":
+            return select_simple(cand_d, m)
+        X, sq_norms = self._store.vectors, self._store.sq_norms
+        pair = store_distances(X[cand], X[cand], sq_norms[cand], self.metric)
+        return select_heuristic(cand_d, pair, m)
+
+    def _distances_to(self, query: np.ndarray) -> Callable[[np.ndarray], np.ndarray]:
+        """distances(rows): from `query` (raw, or a stored vector) to those rows of the store."""
+        X, sq_norms, metric = self._store.vectors, self._store.sq_norms, self.metric
+        query = query[None, :]
+
+        def distances(rows: np.ndarray) -> np.ndarray:
+            return store_distances(query, X[rows], sq_norms[rows], metric)[0]
+
+        return distances
+
+    def delete(self, ids: ArrayLike) -> None:
+        raise NotImplementedError("deleting vectors comes in step 21 (tombstones + repair)")
+
+    def save(self, path: str | Path) -> None:
+        raise NotImplementedError("saving indexes comes in step 20 (header.json + .npy)")
+
+    @classmethod
+    def load(cls, path: str | Path) -> Self:
+        raise NotImplementedError("loading indexes comes in step 20 (header.json + .npy)")
+
+    # --- searching ---------------------------------------------------------------------
+
+    def search(
+        self, query: ArrayLike, k: int, *, ef_search: int | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The k nearest neighbours of one query that the graph walk finds."""
+        query = np.asarray(query, dtype=np.float32)
+        if query.ndim != 1:
+            raise ValueError(f"query must have shape (D,), got {query.shape}; use search_batch")
+        ids, dists = self.search_batch(query[None, :], k, ef_search=ef_search)
+        return ids[0], dists[0]
+
+    def search_batch(
+        self, queries: ArrayLike, k: int, *, ef_search: int | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """ids (Q, k) and distances (Q, k), best first, padded with -1 / +inf.
+
+        One query at a time: each walks its own path through the graph.
+        """
+        queries = np.asarray(queries, dtype=np.float32)
+        if queries.ndim != 2 or queries.shape[1] != self.dim:
+            raise ValueError(f"queries must have shape (Q, {self.dim}), got {queries.shape}")
+        ef = self._ef_search if ef_search is None else ef_search
+        _check_int("ef_search", ef, 1)
+        if isinstance(k, bool) or not isinstance(k, int | np.integer) or k < 0:
+            raise ValueError(f"k must be a non-negative integer, got {k!r}")
+        ids = np.full((len(queries), k), MISSING_ID, dtype=np.int64)
+        dists = np.full((len(queries), k), np.inf, dtype=np.float32)
+        if len(self) == 0 or k == 0:
+            return ids, dists
+        row_to_id = self._store.row_to_id
+        for i, query in enumerate(queries):
+            rows, d = self._search_rows(query, max(int(ef), int(k)))
+            ids[i, : len(rows[:k])] = row_to_id[rows[:k]]
+            dists[i, : len(rows[:k])] = d[:k]
+        return ids, dists
+
+    def _search_rows(self, query: np.ndarray, ef: int) -> tuple[np.ndarray, np.ndarray]:
+        """Algorithm 5: greedy down to layer 1, then search_layer with ef on layer 0."""
+        graph = self._graph
+        distances = self._distances_to(query)
+        ep = np.array([graph.entry_point])
+        for layer in range(graph.max_level, 0, -1):
+            ep = search_layer(graph, distances, ep, 1, layer)[0]
+        return search_layer(graph, distances, ep, ef, 0)

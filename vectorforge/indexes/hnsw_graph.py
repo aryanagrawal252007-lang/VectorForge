@@ -6,6 +6,7 @@ holds no vectors and computes no distances.
 """
 
 import math
+from collections import deque
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -77,6 +78,7 @@ class LayeredGraph:
         neighbors        O(1): a view, no copy
         set_neighbors    O(M), checks included
         layer_sizes      O(n)
+        reachable        O(nodes + links on the layer): one BFS
         memory           (8M + 16) B per node of capacity, plus (4M + 4) B per upper row;
                          a node has 1 / (M - 1) upper rows on average: ~149 B per node at M = 16
     """
@@ -191,6 +193,41 @@ class LayeredGraph:
         """Number of nodes on each layer 0..max_level (a node on layer l is on all below it)."""
         exactly = np.bincount(self._levels[: self._n], minlength=self._max_level + 1)
         return exactly[::-1].cumsum()[::-1]
+
+    def nodes_on(self, layer: int) -> np.ndarray:
+        """The nodes that live on `layer` (level >= layer), in id order."""
+        _check_int("layer", layer, 0)
+        return np.flatnonzero(self._levels[: self._n] >= layer)
+
+    def degrees(self, layer: int) -> np.ndarray:
+        """Number of links of each node on `layer`, in the order of nodes_on(layer)."""
+        nodes = self.nodes_on(layer)
+        if layer == 0:
+            return self._count0[nodes].copy()
+        return self._upper_count[self._upper_start[nodes] + layer - 1]
+
+    def reachable(self, layer: int, start: int | None = None) -> np.ndarray:
+        """Nodes a walk along links on `layer` can reach from `start`, in id order.
+
+        Breadth-first search (BFS): visit everything one link away, then two, and so on,
+        with a queue. Links are one-way, so this follows out-links only. `start` defaults to
+        the entry point, where every search begins. O(nodes + links on the layer).
+        """
+        if start is None:
+            start = self._entry
+            if start == EMPTY:
+                return np.empty(0, dtype=np.int64)
+        self._slot(start, layer)  # checks that start exists and lives on this layer
+        seen = np.zeros(self._n, dtype=bool)
+        seen[start] = True
+        queue = deque([int(start)])
+        while queue:
+            node = queue.popleft()
+            for nb in self.neighbors(node, layer).tolist():
+                if not seen[nb]:
+                    seen[nb] = True
+                    queue.append(nb)
+        return np.flatnonzero(seen)
 
     def _slot(self, node: int, layer: int) -> tuple[np.ndarray, np.ndarray, int]:
         """(links, counts, row) that hold node's list on `layer`, after checking both."""

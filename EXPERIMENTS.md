@@ -430,3 +430,129 @@ one machine, a batch of 1,000 queries. Coarse grid: nprobe in powers of two up t
 nlist values (nlist = √N = 316 at 100K was measured in step 13's Check). Quiet-machine timings
 still vary by about 5-15% between runs, single settings by more. The 4 slowest settings per
 dataset had one timed batched call.
+
+## E6. HNSW neighbour selection: the heuristic vs the M nearest (step 17)
+
+**Question.** On clustered data, does choosing links with the HNSW heuristic (one per direction)
+give higher recall@10 than linking to the M nearest ("simple") at the same ef_search, and why?
+
+**Setup.** Clustered 1K and 10K (100 clusters) and random 10K as a control; 128-D, seed 0, 1,000
+queries, L2, k = 10. M = 16, ef_construction = 100, one build per rule. Each ef_search is one timed
+pass over the queries, searched one at a time. BLAS 1 thread, browsers closed.
+
+**Commands.** `python benchmarks/bench_hnsw_select.py` (2 min) → `results/hnsw_select.csv`,
+`results/hnsw_select_builds.csv`, `plots/hnsw_select.png`. The causes (untimed, 1 min):
+`python benchmarks/bench_hnsw_select.py --investigate` → `results/hnsw_select_causes.csv`. The lost
+neighbours and list lengths (untimed, 1 min): the same with `--check-gaps` →
+`results/hnsw_select_lost.csv`, `results/hnsw_select_lengths.csv`.
+
+**Result 1: recall@10 at equal ef_search** (ms per query in brackets):
+
+| ef_search | clustered 10K: heuristic | simple | random 10K: heuristic | simple |
+|---:|---:|---:|---:|---:|
+| 10 | **0.943** (0.38) | 0.781 (0.36) | 0.357 (0.44) | **0.409** (0.43) |
+| 20 | **0.991** (0.50) | 0.836 (0.46) | 0.511 (0.62) | **0.553** (0.60) |
+| 40 | **1.000** (0.71) | 0.878 (0.58) | 0.681 (0.95) | **0.701** (0.92) |
+| 80 | **1.000** (1.06) | 0.928 (0.78) | 0.835 (1.61) | 0.834 (1.59) |
+| 160 | **1.000** (2.05) | 0.966 (1.51) | **0.935** (2.84) | 0.920 (2.80) |
+
+Brute force takes 0.17 ms per query at 10K. On clustered 1K both rules are above 0.98 everywhere;
+the heuristic leads by 0.008 at ef_search 10 and 0.001 from 40 on.
+
+![HNSW neighbour selection](benchmarks/plots/hnsw_select.png)
+
+The y-axes differ between the plot's columns: the 1K panels span only 0.983-1.000, the random panels
+0.36-0.94. Compare the two rules within a column, not heights across columns.
+
+**Result 2: the graphs.** "Reachable" = nodes a BFS from the entry point reaches.
+
+| Data | Rule | Reachable, layer 0 | Missed, layer 0 | Missed, upper layers | Mean links, layer 0 | Build |
+|---|---|---:|---:|---:|---:|---:|
+| clustered 1K | heuristic | 100% | 0 | 0 | 13.7 | 1.5 s |
+| clustered 1K | simple | 99.90% | 1 | 0 | 24.4 | 1.4 s |
+| clustered 10K | heuristic | 100% | 0 | 0 | 14.1 | 19.1 s |
+| clustered 10K | simple | 99.61% | 39 | 33 | 24.8 | 14.7 s |
+| random 10K | heuristic | 99.57% | **43** | 9 | 18.5 | 25.9 s |
+| random 10K | simple | 98.98% | 102 | 49 | 21.2 | 22.1 s |
+
+**Result 3: why simple selection loses on clustered 10K.** Not mainly because of missed nodes: they
+are only 0.3% of the true neighbours, while recall@10 is 0.16 lower at ef_search 10. The searches
+get stuck in the wrong cluster:
+
+| Clustered 10K, ef_search 10 | heuristic | simple |
+|---|---:|---:|
+| layer-0 links that lead to another cluster | 29% | 2.6% |
+| queries whose layer-0 walk starts in the wrong cluster | 146 | 346 |
+| recall@10 when it starts in the query's cluster | 0.944 | 0.986 |
+| recall@10 when it starts elsewhere | **0.934** | **0.392** |
+| queries whose nearest result is from the wrong cluster | 0 | 151 |
+
+Few links leave a cluster, so the ef nodes in the beam all sit in the wrong one and the stop rule
+ends the search. The way out exists, but the walk does not find it.
+
+**So simple keeps improving with ef_search on clustered 10K**: 0.781 at 10, 0.966 at 160, 0.989 at
+320 and 0.993 at 640, because a wider beam reaches the few links out of the wrong cluster. "Recall
+is 0 whatever ef_search is", as the lesson put it, applies only to true islands: queries whose true
+neighbours are all unreachable. No query here is one. The 39 missed nodes cost 30 of the 10,000 true
+neighbours, which caps recall@10 at 0.997 for any ef_search.
+
+**Result 4: larger clusters.** With 10 clusters of ~1,000 vectors, a cluster is ten times larger
+than ef_construction and the heuristic almost never sees another cluster: in the last 5,000
+insertions all 100 candidates came from the node's own. Recall@10 at ef_search 10 / 40 / 160:
+heuristic 0.697 / 0.954 / 0.999, simple 0.716 / 0.916 / 0.969. The heuristic still wins from 40 on,
+by less, and it now misses 20 nodes. DESIGN.md (step 17) explains why the heuristic guarantees
+nothing.
+
+**Result 5: why simple flattens at 0.9989 on clustered 1K.** The missing neighbours are one
+unreachable node. From ef_search 80 up to 1,000 (= N), simple loses the same 11 of 10,000 true
+neighbours, and all 11 are vector 89, which is in the true top 10 of 11 queries. 1 - 11 / 10,000 =
+0.9989. Node 89 has 16 links of its own, but every node it linked to dropped the link back, so
+nothing points to it and no ef_search can help. The heuristic's graph reaches every node there, and
+its recall reaches 1.000.
+
+**Result 6: on random data, simple is ahead at small ef_search**: by 0.051 at 10, 0.042 at 20 and
+0.020 at 40. They tie at 80, and the heuristic leads by 0.015 at 160. Does list length (21.2 vs 18.5
+links) explain it? Simple's lead in recall@10, with the lengths made equal in four ways:
+
+| Comparison | Mean links | ef 10 | ef 20 | ef 40 | ef 80 | ef 160 |
+|---|---:|---:|---:|---:|---:|---:|
+| as built, M = 16 | 21.2 vs 18.5 | +0.051 | +0.042 | +0.020 | -0.002 | -0.015 |
+| simple's lists cut or padded to the heuristic's length, node by node | 18.5 vs 18.5 | +0.050 | +0.039 | +0.020 | -0.002 | -0.018 |
+| heuristic's lists cut or padded to simple's length, node by node | 21.2 vs 21.2 | +0.036 | +0.016 | +0.004 | -0.012 | -0.020 |
+| rebuilt: simple M = 14 vs heuristic M = 16 | 18.4 vs 18.5 | +0.019 | +0.005 | -0.018 | -0.033 | -0.034 |
+| rebuilt: simple M = 16 vs heuristic M = 20 | 21.2 vs 21.6 | +0.013 | -0.014 | -0.029 | -0.041 | -0.036 |
+
+**List length is part of the answer, not all of it.** At ef_search 10 simple stays ahead in all
+four. Shortening simple's lists changes almost nothing; lengthening the heuristic's closes about a
+third of the gap; rebuilding with another M closes most of it, but M also changes the layers and the
+build searches, so that is not a pure test of length. Extra work is not the reason either: at equal
+ef_search simple computes *fewer* distances (407 vs 424 at 10). What explains the rest is open. In
+practice, the lead is where recall is too low to be useful (0.41-0.70).
+
+**Predictions** (written before the code):
+
+| # | Prediction | Result | Verdict |
+|---:|---|---|---|
+| 1 | Clustered 10K: simple leaves nodes unreachable on layer 0, the heuristic none | 39 vs 0 | right |
+| 2 | Heuristic has higher recall on clustered data, most at small ef_search | +0.162 at 10, +0.034 at 160 | right |
+| 3 | On random data the gap is small | -0.051 at 10 to +0.015 at 160: smaller, but simple wins up to 40 | partly right |
+| 4 | Heuristic lists are shorter, so each expansion is cheaper | shorter (14.1 vs 24.8), but not cheaper: 290 vs 206 distances per query at ef_search 40 | half wrong |
+| 5 | Pure-Python HNSW is slower than brute force at 10K | 2.3x slower at ef_search 10, 3.0x at 20 | right |
+
+The lesson also gave the wrong main cause for prediction 2: unreachable islands. Result 3 shows it
+is walks that start in the wrong cluster and stop there.
+
+**What it shows.**
+- On clustered data the heuristic is clearly better: recall@10 0.991 in 0.50 ms, against 0.966 in
+  1.51 ms for simple. It is the default. The price is a 17-30% longer build at 10K.
+- Shorter lists do not mean less work. Simple's neighbours mostly know each other, so many are
+  already visited; the heuristic's links lead to new nodes, and each one must be scored.
+- High recall can hide lost vectors. On random 10K the heuristic makes 43 vectors (0.43%)
+  impossible to find with any ef_search, yet none was a true top-10 neighbour of a query.
+
+- The heuristic is not better everywhere: on random data simple wins up to ef_search 40.
+
+**Limits.** **One seed**: one dataset, one set of levels and one build per rule, so differences of a
+few thousandths, and the exact numbers of missed nodes, could change with another seed. One timing
+pass per setting, so small time differences mean little. 10K vectors at most: pure-Python builds
+cost 1.5-2.6 ms per insertion. Synthetic clusters are cleaner than real embeddings (step 30).
