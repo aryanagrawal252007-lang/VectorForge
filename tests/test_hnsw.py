@@ -370,6 +370,25 @@ def test_ef_search_of_n_gives_exactly_flat_results(built, flat_ids):
     np.testing.assert_allclose(dists, flat_dists, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize(("selection", "m"), [("heuristic", 2), ("simple", 4)])
+def test_ef_search_of_n_is_exact_among_the_reachable_vectors(selection, m):
+    # Too few links leave some nodes unreachable. The largest ef_search cannot find those, but
+    # it must find everything else: any other miss would be a bug in the search.
+    ds = make_clustered(400, 8, n_clusters=10, n_queries=50, seed=0)
+    index = HNSWIndex(8, m=m, ef_construction=10, selection=selection, seed=0)
+    index.build(np.arange(ds.n), ds.vectors)
+    graph, lost = index.graph, 0
+    for query in ds.queries:
+        start = np.array([graph.entry_point])  # the walk down to layer 0, as in _search_rows
+        for layer in range(graph.max_level, 0, -1):
+            start = search_layer(graph, index._distances_to(query), start, 1, layer)[0]
+        reachable = graph.reachable(0, start=int(start[0]))
+        expected = exact_top(ds.vectors, query, reachable, 10)[0]
+        assert index.search(query, 10, ef_search=ds.n)[0].tolist() == expected
+        lost += len(set(exact_top(ds.vectors, query, np.arange(ds.n), 10)[0]) - set(expected))
+    assert lost > 0  # otherwise this test says nothing about unreachable vectors
+
+
 def test_levels_come_from_the_seeded_generator(built):
     expected = draw_levels(np.random.default_rng(0), CHECK_DATA.n, level_multiplier(16))
     assert built.graph.levels.tolist() == expected.tolist()

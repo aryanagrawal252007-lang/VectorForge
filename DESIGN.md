@@ -624,3 +624,42 @@ which was fixed before the first run; it is a regression check, not a proof.
   - one entry point per layer while inserting (hnswlib): we pass all candidates down, as the paper
     does;
   - an exact nearest-neighbour graph: O(N^2) to build, and its links stay inside clusters.
+
+## Choosing HNSW's parameters (step 18)
+
+Measured in E7 (`benchmarks/bench_hnsw.py`). The defaults stay M = 16, ef_construction = 100,
+ef_search = 50: recall@10 0.957 in 1.13 ms on clustered 100K, 2.5x faster than brute force.
+
+The three settings are fixed at different times, so choose them in this order:
+
+1. **M, by memory** (fixed at build; changing it means a rebuild). More links per node give the walk
+   more ways to go. The graph costs 85 / 149 / 276 bytes per vector for M = 8 / 16 / 32; build time
+   hardly changes. Avoid M = 8: 0.830 recall@10 at ef_search 50 against 0.957, and 858 of 100,000
+   nodes unreachable against 178.
+2. **ef_construction, by build time** (fixed at build). It costs time only, not memory: 50 → 200 takes
+   2.4-3.5x longer. Keep it at 100 or more: at 100K, a graph built with 50 stops at recall 0.985 at
+   ef_search 400, and a search setting cannot repair it. The reason is not known (E7, Result 5).
+3. **ef_search, by the recall you need** (free to change, even per query). On clustered 100K: 50 for
+   0.95, 100 for 0.99. How large it must be depends on the cluster size more than on N: at ef_search
+   10, recall was 0.943 on 10K vectors in clusters of ~100, but 0.697 on 10K in clusters of ~1,000,
+   close to the 0.658 on 100K in clusters of ~1,000. So raise it when clusters get larger; more
+   clusters of the same size matter much less.
+
+- **What a huge ef_search guarantees:** with ef_search = N the search is exact *among the vectors it
+  can reach*, not among all of them. Tested on graphs with unreachable nodes
+  (`test_ef_search_of_n_is_exact_among_the_reachable_vectors`) and checked on all 18 graphs of E7:
+  each neighbour still missing was unreachable.
+- **Which index when, today** (synthetic data, before step 19's speedups):
+  - up to ~10K vectors: brute force, or IVF for single queries on clustered data. HNSW is slower than
+    brute force there;
+  - 100K, clustered: IVF (0.24 ms at recall 1.000) before HNSW (1.80 ms at 0.999);
+  - 100K without structure: brute force for recall above about 0.6. HNSW stops at 0.818.
+- **Why keep M = 16 when M = 32 did better at 100K** (0.989 against 0.957 at ef_search 50, same
+  time)? M = 32 scores up to 32% more vectors per query. That is invisible while Python overhead
+  dominates, but step 19 removes overhead, so the comparison has to be repeated after it, and on
+  real embeddings (step 30). One seed on synthetic data is not enough to change a default.
+- *Not chosen:*
+  - a full grid of M x ef_construction: 9 builds per dataset instead of 5, for combinations that
+    matter less than each setting alone;
+  - setting ef_search automatically from a target recall: it needs ground truth for sample queries.
+    Possible later with the evaluation harness.

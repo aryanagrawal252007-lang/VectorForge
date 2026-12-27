@@ -556,3 +556,146 @@ is walks that start in the wrong cluster and stop there.
 few thousandths, and the exact numbers of missed nodes, could change with another seed. One timing
 pass per setting, so small time differences mean little. 10K vectors at most: pure-Python builds
 cost 1.5-2.6 ms per insertion. Synthetic clusters are cleaner than real embeddings (step 30).
+
+## E7. HNSW parameter sweep: M x ef_construction x ef_search at 1K, 10K and 100K (step 18)
+
+**Question.** (1) How do recall@10 and speed trade off as ef_search grows, for M = 8, 16 and 32?
+(2) Which setting is fastest for a target recall, against brute force and IVF? (3) What do M and
+ef_construction cost in build time and memory, and what do they buy? (4) With a huge ef_search, is
+every neighbour found unless it is unreachable?
+
+**Setup.** The data of E3-E6: `make_clustered` (100 clusters, spread 0.5) and `make_random` at 1K,
+10K and 100K; 128-D, seed 0, 1,000 queries, L2, k = 10. Clustered: M = 8, 16, 32 at ef_construction
+100, and ef_construction 50 and 200 at M = 16. Random (a control): the default build only (M = 16,
+ef_construction 100). ef_search 10, 20, 50, 100, 200, 400. BLAS 1 thread, browsers closed, queries
+timed with nothing else running. IVF's numbers are E5's; brute force and one IVF setting (256/4)
+were measured again at 100K: single-query times agree with E5 within 1% and 6%.
+
+**Commands.** `python benchmarks/bench_hnsw.py` (23 min) → `results/hnsw.csv`,
+`results/hnsw_builds.csv`, `plots/hnsw_sweep.png`, `plots/hnsw_vs_ivf.png`, `plots/hnsw_build.png`.
+The 10K part was measured again with `--only 10000` (see Measurement noise). Stuck queries
+(untimed, 6 min): `--investigate` → `results/hnsw_stuck.csv`.
+
+**Result 1: recall and speed against ef_search, clustered 100K** (ef_construction 100; recall@10,
+ms per query, speedup over brute force's 2.76 ms, one query at a time):
+
+| ef_search | M = 8 | ms | speedup | M = 16 | ms | speedup | M = 32 | ms | speedup |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 | 0.447 | 0.53 | 5.2x | 0.658 | 0.50 | 5.6x | **0.760** | 0.49 | 5.6x |
+| 20 | 0.614 | 0.70 | 4.0x | 0.818 | 0.67 | 4.1x | **0.902** | 0.67 | 4.2x |
+| 50 | 0.830 | 1.15 | 2.4x | 0.957 | 1.13 | 2.5x | **0.989** | 1.16 | 2.4x |
+| 100 | 0.931 | 1.86 | 1.5x | 0.992 | 1.82 | 1.5x | **0.999** | 1.80 | 1.5x |
+| 200 | 0.977 | 3.04 | 0.9x | 0.998 | 2.84 | 1.0x | 1.000 | 2.66 | 1.0x |
+| 400 | 0.993 | 4.57 | 0.6x | 1.000 | 3.95 | 0.7x | 1.000 | 3.66 | 0.8x |
+
+![HNSW recall against ef_search and speed](benchmarks/plots/hnsw_sweep.png)
+
+The default build in full, clustered 100K ("distances" = vectors scored per query, of 100,000):
+
+| ef_search | recall@10 | distances | mean ms | p95 ms | QPS | speedup | batched QPS | batched speedup |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 | 0.658 | 332 | 0.50 | 0.57 | 2,017 | 5.6x | 2,063 | 1.56x |
+| 20 | 0.818 | 465 | 0.67 | 0.74 | 1,500 | 4.1x | 1,540 | 1.17x |
+| 50 | 0.957 | 726 | 1.13 | 1.21 | 888 | 2.5x | 897 | 0.68x |
+| 100 | 0.992 | 932 | 1.82 | 2.01 | 548 | 1.5x | 555 | 0.42x |
+| 200 | 0.998 | 1,072 | 2.84 | 3.11 | 352 | 1.0x | 354 | 0.27x |
+| 400 | 1.000 | 1,147 | 3.95 | 4.20 | 253 | 0.7x | 254 | 0.19x |
+
+**Result 2: the fastest setting per target** (HNSW: M/ef_construction/ef_search; IVF: nlist/nprobe,
+from E5; "batched" is each index's fastest batched setting, against batched brute force):
+
+| Data | recall@10 >= | HNSW | one at a time | batched | IVF | one at a time | batched |
+|---|---:|---|---:|---:|---|---:|---:|
+| clustered 1K | 0.95 | 16/50/10 | 0.304 ms, 0.22x | 0.03x | 256/8 | 0.053 ms, 1.23x | 0.37x |
+| clustered 10K | 0.95 | 32/100/20 | 0.490 ms, 0.35x | 0.15x | 64/1 | 0.058 ms, 2.85x | 2.35x |
+| clustered 100K | 0.90 | 32/100/20 | 0.665 ms, 4.15x | 1.16x | 1024/8 | 0.218 ms, 12.63x | 5.40x |
+| clustered 100K | 0.95 | 16/200/50 | 1.125 ms, 2.45x | 0.68x | 256/4 | 0.240 ms, 11.48x | 3.79x |
+| clustered 100K | 0.99 | 32/100/100 | 1.797 ms, 1.54x | 0.42x | 256/4 | 0.240 ms, 11.48x | 3.79x |
+| random 1K | 0.95 | 16/100/50 | 0.961 ms, 0.07x | 0.01x | 64/64 | 0.148 ms, 0.42x | 0.07x |
+| random 10K | 0.95 | 16/100/200 | 3.498 ms, 0.05x | 0.02x | 64/64 | 0.577 ms, 0.30x | 0.15x |
+| random 100K | 0.90 | not reached (best 0.818) | - | - | 64/64 | 12.92 ms, 0.21x | 0.06x |
+
+![HNSW against IVF at 100K](benchmarks/plots/hnsw_vs_ivf.png)
+
+**Result 3: what the build settings cost** (clustered; "unreached" = nodes a BFS from the entry
+point misses on layer 0; the last column is their share of the queries' true top-10 neighbours):
+
+| M | ef_c | build 1K, s | 10K, s | 100K, s | 100K alone, s (estimate) | graph, B/vector | total at 100K, MB | unreached at 100K | true neighbours |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8 | 100 | 1.6 | 19.5 | 321 | 258 | 85 | 72.6 | 858 | 0.08% |
+| 16 | 50 | 1.0 | 10.2 | 226 | 181 | 149 | 78.9 | 316 | 0.02% |
+| **16** | **100** | 1.5 | 19.0 | 358 | 287 | 149 | 78.9 | 178 | 0.01% |
+| 16 | 200 | 2.3 | 35.8 | 579 | 464 | 149 | 78.9 | 106 | 0.01% |
+| 32 | 100 | 1.5 | 18.7 | 338 | 271 | 276 | 91.7 | 41 | 0.00% |
+
+The 100K graphs were built four at a time, each on its own fast core. Inserting the same 1,000
+vectors into the default graph took 1.25x longer with four running than alone; the estimate divides
+by that. Random 100K took 575 s and left **2,201 nodes (2.2%) unreached**, which are 0.02% of the
+true neighbours. Brute force stores 64.0 MB; IVF at 100K builds in 0.2-15 s.
+
+![HNSW build time, memory and what ef_construction buys](benchmarks/plots/hnsw_build.png)
+
+**Result 4 (the Check): ef_search = N.** Over all 18 graphs, 4 of 19,200 true neighbours were
+missed, all with M = 8, and **none of the 4 was reachable** from the walk's starting node. So the
+search is exact among what it can reach. Only 20 queries per graph were tested at 100K (each takes
+long), and they missed nothing.
+
+**Result 5: ef_construction matters once clusters are large.** recall@10 on clustered 100K, M = 16:
+
+| ef_search | ef_construction 50 | 100 | 200 |
+|---:|---:|---:|---:|
+| 10 | 0.636 | 0.658 | 0.677 |
+| 50 | 0.931 | 0.957 | 0.970 |
+| 100 | 0.966 | 0.992 | 0.996 |
+| 400 | **0.985** | 1.000 | 1.000 |
+
+At 1K and 10K, going from 50 to 200 never gains more than 0.003. At 100K the cheap build cannot be
+rescued by a larger ef_search: 0.985 at 400 and still 0.994 at 1,600.
+
+**The cause is open.** The guess was that whole queries get stuck in a wrong cluster (E6, Result 3).
+It is wrong: at ef_search 400 **no query is stuck** in any of the three graphs checked. Being stuck
+does happen at ef_search 100: 13 queries with M = 8 and 2 with the default build, all of which
+started in another cluster. Unreachable nodes explain only 0.02 of the 1.5 percentage points lost.
+So the lost neighbours are in the right cluster and reachable, but the walk stops before it gets to
+them.
+
+**Predictions** (written before the code):
+
+| # | Prediction | Result | Verdict |
+|---:|---|---|---|
+| 1 | Slower than brute force at 1K and 10K; 2-3x faster on clustered 100K at recall >= 0.95 | at best 0.22x and 0.46x; 2.45x | right |
+| 2 | IVF stays faster than HNSW on clustered 100K | 0.240 ms at recall 1.000, against 1.80 ms at 0.999 | right |
+| 3 | Random 100K does not reach recall 0.90 at ef_search 400 | 0.818 | right |
+| 4 | Larger M: higher recall at equal ef_search, but M = 16 and 32 close at equal time | higher, but not close: at 0.67 ms, 0.902 against 0.818 | half wrong |
+| 5 | ef_construction 50 → 200 more than doubles the build for a small gain in recall | 2.4-3.5x the build; gain up to 0.003 at 1K and 10K, but up to 0.041 at 100K | half wrong |
+| 6 | Batched, the advantage at 100K mostly disappears | 1.16x at recall 0.90, 0.68x at 0.95 | right |
+| 7 | Unreachable nodes at 100K cost less than 0.001 of recall@10 | at most 0.0008 (M = 8) | right |
+
+**What it shows.**
+- **The algorithm works; the implementation is the bottleneck.** With M = 32 and ef_search 100,
+  HNSW scores 1,031 vectors instead of 100,000 (97x fewer) for recall 0.999, yet is only 1.54x
+  faster: each distance costs 1.7 µs in Python against 0.028 µs in brute force's one BLAS call.
+  Step 19 attacks this.
+- **The crossover with brute force is at about 1,100 distances at 100K** (ef_search 200). The lesson
+  estimated 1,300.
+- **M = 32 beats M = 16 on this data at 100K**: more recall in the same time and build time, for 16%
+  more memory. It scores 6-32% more vectors, which costs nothing visible while the Python overhead
+  dominates. That may change after step 19.
+- **Recall depends on the cluster size more than on N.** At ef_search 10 the default gives 0.943 on
+  10K vectors in clusters of ~100 and 0.658 on 100K in clusters of ~1,000. E6 measured 0.697 on 10K
+  vectors in clusters of ~1,000.
+- **On clustered data IVF beats HNSW at every size and target.** Clean, separate clusters are its
+  best case: one cell nearly equals one cluster. On random 100K the two are close to each other, and at recall
+  0.70 and above both are slower than brute force.
+
+**Measurement noise.** Something slowed the laptop during the 10K part of the first run: brute force
+took 0.196-0.264 ms (E5: 0.165-0.171) and the default build 26.6 s (E6: 19.1 s). The 10K part was
+run again alone: 0.165-0.169 ms and 19.0 s. Recall and distance counts were identical in both runs.
+The tables use the second run for 10K and the first for 1K and 100K, where brute force agreed with
+E5 before and after the HNSW timings.
+
+**Limits.** One seed, one build per setting, synthetic data with clean clusters. M and
+ef_construction were varied one at a time, so their combinations are untested, and M = 32 was not
+tried on random data. Batched HNSW from ef_search 100 up was timed on 200 queries instead of 1,000.
+The 100K build times are inflated by sharing, and the M = 8 build ran partly with fewer neighbours,
+so compare them loosely.
