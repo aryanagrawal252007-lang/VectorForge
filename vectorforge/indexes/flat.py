@@ -7,8 +7,9 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from vectorforge.indexes.base import CHUNK_QUERIES, MISSING_ID, Index
-from vectorforge.metrics import dot_product, normalize, squared_euclidean
+from vectorforge.metrics import dot_product, normalize, squared_euclidean, squared_norms
 from vectorforge.persistence import load_folder, rebuilding, save_folder
+from vectorforge.quantize import ScalarQuantizer
 from vectorforge.store import RowFilter, VectorStore
 from vectorforge.threads import run_chunks
 from vectorforge.topk import topk
@@ -19,6 +20,11 @@ _BYTES_PER_SCORE = 12
 _CHUNK_BYTES = 64 * 2**20  # at most this much per chunk, and every thread works on one chunk
 # Copying a row into a new matrix takes as long as scoring it for about 3 queries (100K x 128).
 _COPY_COST = 3
+# int8: up to this many queries at once are scored by the compiled loop, more by a matrix multiply
+# on decoded blocks of rows, which costs the decoding once for all of them (_code_dots). Measured
+# at 2K, 10K and 100K vectors: the loop is faster for 8 queries, the matrix multiply for 16.
+_FEW_QUERIES = 8
+_BLOCK_ROWS = 1024  # 512 KB of floats at D = 128, which stays in the processor's cache
 
 
 class FlatIndex(Index):
@@ -29,17 +35,21 @@ class FlatIndex(Index):
     ||x||^2 for "l2", and unit-length vectors for "cosine" (so cosine distance = 1 - q_unit . x,
     with no per-query normalisation of the N stored vectors).
 
+    storage="int8" keeps 1 byte per number instead of 4. The search is still over every vector, but
+    the vectors are rounded (vectorforge.quantize), so it misses some true neighbours: about 3 of
+    100 in E14. `build` finds the range of the values, so it has to come before the first `add`.
+
     Complexity:
         build, add          O(ND)
         search              O(ND) for distances (one BLAS call) + O(N + k log k) for top-k
         search_batch of Q   O(QND), in chunks of queries: at most ~64 MiB more per thread
         with a filter       m rows pass: O(mD) to copy them + O(QmD), or O(QND) if most pass
         delete of B         O(B + tombstones); N above counts dead rows too, until compact, O(ND)
-        memory              the store: N x D x 4 B + 12 B per vector + ~100 B per id (dict)
+        memory              the store: N x D x 4 B (int8: 1 B) + 12 B per vector + ~100 B per id (dict)
     """
 
-    def __init__(self, dim: int, metric: str = "l2") -> None:
-        self._store = VectorStore(dim, metric)
+    def __init__(self, dim: int, metric: str = "l2", *, storage: str = "float32") -> None:
+        self._store = VectorStore(dim, metric, storage=storage)
 
     @property
     def dim(self) -> int:
@@ -48,6 +58,11 @@ class FlatIndex(Index):
     @property
     def metric(self) -> str:
         return self._store.metric
+
+    @property
+    def storage(self) -> str:
+        """How the vectors are kept: "float32" or "int8"."""
+        return self._store.storage
 
     def __len__(self) -> int:
         return len(self._store)
@@ -60,8 +75,8 @@ class FlatIndex(Index):
 
     def build(self, ids: ArrayLike, vectors: ArrayLike) -> None:
         """Replace the contents. If the new data is invalid, the old contents are kept."""
-        store = VectorStore(self.dim, self.metric)
-        store.add_batch(ids, vectors)  # raises before we touch self._store
+        store = VectorStore(self.dim, self.metric, storage=self.storage)
+        store.add_batch(ids, vectors, train=True)  # raises before we touch self._store
         self._store = store
 
     def add(self, ids: ArrayLike, vectors: ArrayLike) -> None:
@@ -152,7 +167,7 @@ def scan(
     """
     if isinstance(k, bool) or not isinstance(k, int | np.integer) or k < 0:
         raise ValueError(f"k must be a non-negative integer, got {k!r}")
-    X, sq_norms, row_to_id = store.vectors, store.sq_norms, store.row_to_id
+    X, sq_norms, row_to_id = store.data, store.sq_norms, store.row_to_id
     n, out = store.n_rows, store.dead_rows
     if allowed is not None:
         if len(allowed.rows) * (len(queries) + _COPY_COST) < n * len(queries):
@@ -168,7 +183,7 @@ def scan(
     dists = np.full((len(queries), k), np.inf, dtype=np.float32)
 
     def search_chunk(start: int, stop: int) -> None:
-        d = store_distances(queries[start:stop], X, sq_norms, store.metric)
+        d = store_distances(queries[start:stop], X, sq_norms, store.metric, store.quantizer)
         # At +inf a row loses to every row that may be returned. If there are too few of those,
         # its id (-1) and distance (+inf) are exactly the usual padding.
         d[:, out] = np.inf
@@ -181,19 +196,68 @@ def scan(
 
 
 def store_distances(
-    queries: np.ndarray, vectors: np.ndarray, sq_norms: np.ndarray, metric: str
+    queries: np.ndarray,
+    vectors: np.ndarray,
+    sq_norms: np.ndarray,
+    metric: str,
+    quantizer: ScalarQuantizer | None = None,
 ) -> np.ndarray:
     """(Q, N) distances, smaller = more similar, to vectors prepared the VectorStore way.
 
     "Prepared": unit length for "cosine", and sq_norms = ||x||^2 of every row for "l2".
     The vectors can be a whole store (FlatIndex), the rows of a few cells, or IVF's
     centroids: they only need to be prepared the same way. Queries are raw (not normalised).
+
+    With a quantizer, `vectors` are its codes, and the distances are those to the vectors that the
+    codes stand for. The formulas are the same: only the dot products are computed another way.
     """
-    if metric == "l2":
-        return squared_euclidean(queries, vectors, x_sq_norms=sq_norms)
     if metric == "cosine":  # vectors are already unit length: only the query is normalised
-        sims = dot_product(normalize(queries), vectors)
-        np.clip(sims, -1, 1, out=sims)
-        return np.subtract(1, sims, out=sims)
-    dots = dot_product(queries, vectors)  # "dot"
-    return np.negative(dots, out=dots)
+        queries = normalize(queries)
+    if quantizer is not None:
+        dots = _code_dots(queries, vectors, quantizer)
+        if metric == "l2":  # as in squared_euclidean
+            dots *= -2
+            dots += squared_norms(queries)[:, None]
+            dots += sq_norms
+            return np.maximum(dots, 0, out=dots)
+        if metric == "cosine":
+            dots /= np.sqrt(sq_norms)  # decoded vectors are not exactly unit length
+    elif metric == "l2":
+        return squared_euclidean(queries, vectors, x_sq_norms=sq_norms)
+    else:
+        dots = dot_product(queries, vectors)
+    if metric == "cosine":
+        np.clip(dots, -1, 1, out=dots)
+        return np.subtract(1, dots, out=dots)
+    return np.negative(dots, out=dots)  # "dot"
+
+
+def _code_dots(
+    queries: np.ndarray, codes: np.ndarray, quantizer: ScalarQuantizer, compiled: bool | None = None
+) -> np.ndarray:
+    """(Q, N): q . x for every vector x that the codes stand for.
+
+    Two ways, because neither is always better (E14). BLAS cannot multiply bytes, so a matrix
+    multiply needs floats: decoding a block of rows costs time once, for all the queries. A
+    compiled loop reads the bytes directly, with no such cost, but each of its products is slower.
+    So the loop takes few queries, the matrix multiply many. `compiled` is for tests; None decides
+    by the number of queries, and without Numba it is always the matrix multiply.
+    """
+    weights, offsets = quantizer.weights(queries)
+    dots = np.empty((len(queries), len(codes)), dtype=np.float32)
+    fast = None
+    if compiled or (compiled is None and len(queries) <= _FEW_QUERIES):
+        try:
+            # Imported here and not at the top of the file, because Numba is optional.
+            from vectorforge.indexes import hnsw_fast as fast
+        except ImportError:
+            if compiled:
+                raise
+    if fast is not None:
+        fast.code_dots(np.ascontiguousarray(weights), np.ascontiguousarray(codes), dots)
+    else:
+        for start in range(0, len(codes), _BLOCK_ROWS):
+            block = codes[start : start + _BLOCK_ROWS].astype(np.float32)
+            np.matmul(weights, block.T, out=dots[:, start : start + _BLOCK_ROWS])
+    dots += offsets[:, None]
+    return dots

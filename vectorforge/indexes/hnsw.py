@@ -42,6 +42,8 @@ SELECTIONS = ("heuristic", "simple")
 _SCAN_SWITCH = 6
 _NO_FILTER = np.empty(0, dtype=bool)
 _NO_FILTER.flags.writeable = False  # as a RowFilter's mask, or Numba would compile twice
+_NO_LEVELS = np.empty(0, dtype=np.float32)  # of codes: there are none in a float32 store
+_NO_LEVELS.flags.writeable = False  # as ScalarQuantizer's, for the same reason
 
 Pair = tuple[float, int]  # (distance, node): the order every comparison in the search uses
 
@@ -252,6 +254,10 @@ class HNSWIndex(Index):
     Delete: a deleted node is taken out of the graph at once, and the lists that lose a link to it
     are repaired (_unlink), so no search walks over dead nodes. compact only renumbers.
 
+    storage="int8" keeps 1 byte per number instead of 4 (vectorforge.quantize). The graph is built
+    from the rounded vectors too: those are what a search meets, and what a loaded index still has
+    when more are added. `build` finds the range of the values, so it comes before the first `add`.
+
     Graph nodes are the VectorStore's rows; results are mapped back to the user's ids. The
     graph depends on the insertion order and the seed (the levels): the same data, order and
     seed always give the same graph.
@@ -284,6 +290,7 @@ class HNSWIndex(Index):
         ef_search: int = 50,
         *,
         selection: str = "heuristic",
+        storage: str = "float32",
         seed: int = 0,
         compiled: bool | None = None,
     ) -> None:
@@ -293,7 +300,7 @@ class HNSWIndex(Index):
         _check_int("ef_search", ef_search, 1)
         if selection not in SELECTIONS:
             raise ValueError(f"selection must be one of {SELECTIONS}, got {selection!r}")
-        self._store = VectorStore(dim, metric)  # also validates dim and metric
+        self._store = VectorStore(dim, metric, storage=storage)  # also validates all three
         self._m = int(m)
         self._m_l = level_multiplier(m)
         self._ef_construction = int(ef_construction)
@@ -315,6 +322,11 @@ class HNSWIndex(Index):
     @property
     def metric(self) -> str:
         return self._store.metric
+
+    @property
+    def storage(self) -> str:
+        """How the vectors are kept: "float32" or "int8"."""
+        return self._store.storage
 
     def __len__(self) -> int:
         return len(self._store)
@@ -361,8 +373,9 @@ class HNSWIndex(Index):
 
     def build(self, ids: ArrayLike, vectors: ArrayLike) -> None:
         """Replace the contents with these vectors. Invalid data keeps the old index."""
-        store = VectorStore(self.dim, self.metric)
-        rows = store.add_batch(ids, vectors)  # validates everything first; normalises for cosine
+        store = VectorStore(self.dim, self.metric, storage=self.storage)
+        # Validates everything first; normalises for cosine, and rounds for int8.
+        rows = store.add_batch(ids, vectors, train=True)
         self._store = store
         self._graph = LayeredGraph(self._m, capacity=max(1, len(rows)))
         self._marks = []
@@ -394,7 +407,7 @@ class HNSWIndex(Index):
                     self._m, self._ef_construction, self._selection == "heuristic",
                 )  # fmt: skip
             return
-        distances = self._distances_to(self._store.vectors[row])
+        distances = self._distances_to(self._store.take([row])[0])
         ep = np.array([entry])
         for layer in range(top, level, -1):  # above the new node's level: only find a start
             ep = search_layer(graph, distances, ep, 1, layer)[0]
@@ -411,8 +424,7 @@ class HNSWIndex(Index):
         links = np.append(self._graph.neighbors(e, layer), node)
         limit = self._graph.max_degree(layer)
         if len(links) > limit:
-            X, sq_norms = self._store.vectors, self._store.sq_norms
-            d = store_distances(X[e][None, :], X[links], sq_norms[links], self.metric)[0]
+            d = self._distances_to(self._store.take([e])[0])(links)
             order = np.lexsort((links, d))  # nearest first, ties to the lower node
             links, d = links[order], d[order]
             links = links[self._select(links, d, limit)]  # may drop `node`: then one-way
@@ -422,8 +434,8 @@ class HNSWIndex(Index):
         """Positions of the candidates to link to, by the index's selection rule."""
         if self._selection == "simple":
             return select_simple(cand_d, m)
-        X, sq_norms = self._store.vectors, self._store.sq_norms
-        pair = store_distances(X[cand], X[cand], sq_norms[cand], self.metric)
+        X, sq_norms = self._store.take(cand), self._store.sq_norms[cand]
+        pair = store_distances(X, X, sq_norms, self.metric)
         return select_heuristic(cand_d, pair, m)
 
     def _compiled_state(self) -> tuple:
@@ -432,7 +444,14 @@ class HNSWIndex(Index):
         Collected again for each call, because adding vectors can replace any of the arrays.
         """
         fast, store = _load_compiled(True), self._store
-        space = fast.Space(store.vectors, store.sq_norms, fast.METRIC_CODES[self.metric])
+        levels = store.quantizer
+        space = fast.Space(
+            store.data,
+            store.sq_norms,
+            fast.METRIC_CODES[self.metric],
+            _NO_LEVELS if levels is None else levels.low,
+            _NO_LEVELS if levels is None else levels.step,
+        )
         return space, self._graph.arrays()
 
     @contextmanager
@@ -456,11 +475,11 @@ class HNSWIndex(Index):
 
     def _distances_to(self, query: np.ndarray) -> Callable[[np.ndarray], np.ndarray]:
         """distances(rows): from `query` (raw, or a stored vector) to those rows of the store."""
-        X, sq_norms, metric = self._store.vectors, self._store.sq_norms, self.metric
+        take, sq_norms, metric = self._store.take, self._store.sq_norms, self.metric
         query = query[None, :]
 
         def distances(rows: np.ndarray) -> np.ndarray:
-            return store_distances(query, X[rows], sq_norms[rows], metric)[0]
+            return store_distances(query, take(rows), sq_norms[rows], metric)[0]
 
         return distances
 
@@ -532,15 +551,13 @@ class HNSWIndex(Index):
         cand = np.unique(np.concatenate([graph.neighbors(x, layer) for x in gone]))
         cand = cand[~dead[cand] & (cand != node) & ~np.isin(cand, kept)]
         if len(cand):
-            X, sq_norms = self._store.vectors, self._store.sq_norms
-            d = store_distances(X[node][None, :], X[cand], sq_norms[cand], self.metric)[0]
+            d = self._distances_to(self._store.take([node])[0])(cand)
             for i in np.lexsort((cand, d)).tolist():  # nearest first, ties to the lower node
                 if len(kept) == graph.max_degree(layer):
                     break
                 if self._selection == "heuristic" and kept:
-                    to_kept = store_distances(X[cand[i]][None, :], X[kept], sq_norms[kept],
-                                              self.metric)[0]  # fmt: skip
-                    if (to_kept < d[i]).any():
+                    to_kept = self._distances_to(self._store.take([cand[i]])[0])
+                    if (to_kept(kept) < d[i]).any():
                         continue
                 kept.append(int(cand[i]))
         graph.set_neighbors(node, layer, kept)

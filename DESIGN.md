@@ -1121,3 +1121,50 @@ for the recall, but a weaker index than one made from the data (E13, clustered):
 
 So LSH is for data that changes all the time and must be searchable at once, or when a predictable recall matters
 more than speed. For the RAG demo HNSW and IVF are the better choices.
+
+## int8 storage: scalar quantization (step 25)
+
+`vectorforge/quantize.py`: `ScalarQuantizer`. Used through `VectorStore(..., storage="int8")`, `FlatIndex(...,
+storage="int8")` and `HNSWIndex(..., storage="int8")`. The benchmark is `benchmarks/bench_int8.py` (E14). It has not been
+run in full yet; the numbers below come from trials, which E14 lists too.
+
+**The idea.** Every number of a stored vector is rounded to one of 256 levels and kept as one byte (uint8) instead of
+four. The levels of a dimension go from its smallest to its largest value in 255 equal steps:
+
+    code = round((x - low) / step)          x is about low + code x step, wrong by at most step / 2
+
+Example: values from -2.0 to 3.1 give a step of 0.02. 0.537 becomes code 127, which means 0.54.
+
+- **The query stays float32** ("asymmetric distance"). Only one of the two sides is rounded, so the error is smaller than
+  with two, and it costs nothing: q . x = q . low + (q x step) . code. The scaling moves from every stored vector to
+  the one query, and codes are never decoded for a dot product.
+- **One range per dimension.** *Not chosen:* one range for all. It is about as good on our data (0.965 against 0.969 in a
+  trial), but a dimension with small values would get only a few of the levels. *Not chosen:* 4 bits, with a recall
+  of 0.61 in the same trial.
+- **`build` fixes the range**, and it is saved with the codes. Adding before a build is an error, as for IVF: from a
+  single first vector every range would be one point, and all later vectors would be rounded to it. Values added
+  later that lie outside are cut off at the end. *Not chosen:* widening the range. Everything would have to be decoded
+  and rounded again, and the errors would add up. If the data changes a lot, build again.
+- **min and max** lose nothing at the ends, but a single extreme vector makes the steps large for everyone. *Not chosen:*
+  cutting off the outermost 0.1% on purpose, which needs one more setting. Look at the data for outliers first.
+- **The original vectors are not kept.** Keeping them for a last exact comparison would find the lost neighbours again,
+  but then nothing is saved. That idea (re-ranking) comes with IVF-PQ.
+- **Norms are those of the rounded vectors.** So an l2 distance is exactly the distance to what is stored, and only
+  the vector is wrong, not the formula as well.
+- **Cosine divides by the rounded vector's length.** Rounding leaves lengths between about 0.996 and 1.004, and without
+  the division a longer vector would look more similar. Recall on clustered data: 0.968 with it, 0.946 without.
+  A zero vector is not scaled, because it has no direction and its rounded version would get a random one.
+- **It is a setting of the store, not an index of its own.** Ids, tombstones, growth and compaction are the same for floats
+  and bytes, and every index that asks the store for its vectors gets decoded ones. IVF and LSH do not offer it yet.
+
+**Brute force has two ways to multiply** (`flat._code_dots`), because BLAS cannot multiply bytes:
+
+- up to 8 queries at a time: a compiled loop over the codes. It reads a quarter of the memory and decodes nothing.
+- more: decode 1,024 rows at a time, which fit into the processor's cache, and use one matrix multiply. The decoding is
+  paid once for all queries. This is also the way without Numba.
+
+**HNSW.** The graph is built from the rounded vectors, because those are what a search meets and all that a loaded index
+still has when more are added. Comparing a query with stored vectors uses the weights above. Choosing links compares two
+stored vectors, so there both have to be decoded, inside the loop and without storing them
+(`hnsw_fast.distance_between`). Numba makes a second version of every compiled function for codes, from the same source.
+float32 indexes give the same graphs and results as before, bit for bit (checked with hashes against the old code).

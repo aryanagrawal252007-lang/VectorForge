@@ -9,7 +9,10 @@ from numpy.typing import ArrayLike
 
 from vectorforge.metrics import METRICS, normalize, squared_norms
 from vectorforge.persistence import check_array
+from vectorforge.quantize import ScalarQuantizer
 
+STORAGES = ("float32", "int8")  # how a store keeps its vectors
+_DECODE_ROWS = 8192  # codes decoded at a time, so that the temporary floats stay small
 TOMBSTONE = -1  # the id of a deleted row; users cannot take it, because -1 means "no result"
 
 
@@ -83,29 +86,51 @@ class VectorStore:
     Per metric: "cosine" stores vectors normalised to length 1 (cosine search becomes a dot
     product); every metric stores ||x||^2 per row so L2 search can skip computing it.
 
+    storage="int8" keeps one byte per number instead of four: the matrix then holds codes (uint8),
+    and the numbers they stand for are slightly rounded (ScalarQuantizer). The original vectors
+    are not kept, and sq_norms are the norms of the rounded ones, so that a distance is exactly the
+    distance to what is stored. The levels come from the first batch, which therefore has to be
+    added with train=True and should be typical for all the others.
+
+    For cosine, rounding leaves lengths between about 0.996 and 1.004, which would count as
+    similarity. So a code stands for the decoded vector scaled back to length 1, and searches divide
+    by the length in sq_norms (E14: recall 0.97 instead of 0.95 on clustered data).
+
     Complexity:
         add                O(D) amortised; O(ND) on the occasional resize
         add_batch of B     O(BD) amortised
         delete of B        O(B + tombstones)
         compact            O(ND)
         row_of, `in`       O(1) on average (hash table)
-        memory             capacity x D x 4 B (up to 2x the rows actually stored)
+        memory             capacity x D x 4 B, or 1 B for int8 (up to 2x the rows stored)
                            + 12 B per row (int64 id, float32 norm)
                            + ~95-115 B per id for the dict (measured with tracemalloc)
     """
 
-    def __init__(self, dim: int, metric: str = "l2", initial_capacity: int = 1024) -> None:
+    def __init__(
+        self,
+        dim: int,
+        metric: str = "l2",
+        initial_capacity: int = 1024,
+        *,
+        storage: str = "float32",
+    ) -> None:
         if isinstance(dim, bool) or not isinstance(dim, int | np.integer) or dim < 1:
             raise ValueError(f"dim must be a positive integer, got {dim!r}")
         if metric not in METRICS:
             raise ValueError(f"unknown metric {metric!r}, expected one of {METRICS}")
         if initial_capacity < 1:
             raise ValueError(f"initial_capacity must be at least 1, got {initial_capacity}")
+        if storage not in STORAGES:
+            raise ValueError(f"unknown storage {storage!r}, expected one of {STORAGES}")
         self._dim = int(dim)
         self._metric = metric
+        self._storage = storage
+        self._quantizer: ScalarQuantizer | None = None  # int8: the levels, once trained
         self._size = 0  # rows in use, dead ones too; rows [size:capacity] are spare room
         # np.empty does not fill the memory: only rows [:size] are ever read.
-        self._data = np.empty((initial_capacity, self._dim), dtype=np.float32)
+        kind = np.uint8 if storage == "int8" else np.float32
+        self._data = np.empty((initial_capacity, self._dim), dtype=kind)
         self._sq_norms = np.empty(initial_capacity, dtype=np.float32)
         self._row_to_id = np.empty(initial_capacity, dtype=np.int64)
         self._id_to_row: dict[int, int] = {}  # live vectors only
@@ -123,6 +148,16 @@ class VectorStore:
         return self._metric
 
     @property
+    def storage(self) -> str:
+        """How the vectors are kept: "float32" or "int8"."""
+        return self._storage
+
+    @property
+    def quantizer(self) -> ScalarQuantizer | None:
+        """What the codes of an int8 store mean. None for float32, and before the first batch."""
+        return self._quantizer
+
+    @property
     def capacity(self) -> int:
         return len(self._data)
 
@@ -131,12 +166,32 @@ class VectorStore:
         """The stored vectors, (N, D) float32: a read-only view, not a copy.
 
         Ask for it again after inserting: a resize moves the data to a new array.
+        For int8 it is a new array with all of them decoded, 4 times the memory of the codes. So
+        searches use `data` or `take` instead.
         """
+        if self._storage == "int8":
+            return _read_only(self.take(np.arange(self._size)))
+        return self.data
+
+    @property
+    def data(self) -> np.ndarray:
+        """The matrix as it is kept, a read-only view: float32 vectors, or uint8 codes."""
         return _read_only(self._data[: self._size])
+
+    def take(self, rows: ArrayLike) -> np.ndarray:
+        """The vectors in these rows as a new float32 array, decoded if they are codes."""
+        data = self._data[rows]
+        if self._quantizer is None:
+            return data
+        vectors = self._quantizer.decode(data)
+        if self._metric == "cosine":
+            vectors /= np.sqrt(self._sq_norms[rows])[:, None]
+        return vectors
 
     @property
     def sq_norms(self) -> np.ndarray:
-        """||x||^2 of every stored row, (N,) float32 (pass as x_sq_norms for L2 search)."""
+        """||x||^2 of every stored row, (N,) float32 (pass as x_sq_norms for L2 search). For int8 of
+        the decoded row; for cosine that is not exactly 1, and similarities are divided by it."""
         return _read_only(self._sq_norms[: self._size])
 
     @property
@@ -168,6 +223,8 @@ class VectorStore:
         The estimate matched tracemalloc to within 1% at 10K, 100K and 1M ids.
         """
         arrays = self._data.nbytes + self._sq_norms.nbytes + self._row_to_id.nbytes
+        if self._quantizer is not None:
+            arrays += self._quantizer.nbytes
         return arrays + sys.getsizeof(self._id_to_row) + 64 * len(self._id_to_row)
 
     def __len__(self) -> int:
@@ -179,7 +236,7 @@ class VectorStore:
 
     def __repr__(self) -> str:
         return (
-            f"VectorStore(dim={self._dim}, metric={self._metric!r}, "
+            f"VectorStore(dim={self._dim}, metric={self._metric!r}, storage={self._storage!r}, "
             f"size={len(self)}, capacity={self.capacity})"
         )
 
@@ -205,24 +262,52 @@ class VectorStore:
             raise ValueError("vectors contain NaN or infinity")
         return ids, vectors
 
-    def add_batch(self, ids: ArrayLike, vectors: ArrayLike) -> np.ndarray:
+    def add_batch(self, ids: ArrayLike, vectors: ArrayLike, *, train: bool = False) -> np.ndarray:
         """Insert B vectors with their ids; return the rows they were stored in.
 
         All-or-nothing: every check runs before anything is written. O(BD) amortised.
+
+        `train` is for int8: take the range of every dimension from this batch. An index does so in
+        its `build`. Taking it from whatever comes first would be a trap: from a single vector,
+        every range is one point, and all later vectors would be rounded to it.
         """
         ids, vectors = self._validate(ids, vectors)
         if self._metric == "cosine":
             vectors = normalize(vectors)  # a new array: the caller's data is not changed
+        sq_norms = None
+        if self._storage == "int8" and len(vectors):
+            if train and self._size == 0:
+                self._quantizer = ScalarQuantizer.train(vectors)
+            if self._quantizer is None:
+                raise RuntimeError(
+                    "int8 storage does not know the range of the values yet: call "
+                    "build(ids, vectors) first"
+                )
+            vectors, sq_norms = self._encode(vectors)
         start, end = self._size, self._size + len(ids)
         if end > self.capacity:
             self._grow(end)
         self._data[start:end] = vectors
-        self._sq_norms[start:end] = squared_norms(vectors)
+        self._sq_norms[start:end] = squared_norms(vectors) if sq_norms is None else sq_norms
         self._row_to_id[start:end] = ids
         self._id_to_row.update(zip(ids.tolist(), range(start, end), strict=True))
         self._size = end
         self._state = object()
         return np.arange(start, end)
+
+    def _encode(self, vectors: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The codes of these vectors, and ||y||^2 of the decoded codes."""
+        codes = self._quantizer.encode(vectors)
+        sq_norms = np.empty(len(codes), dtype=np.float32)
+        for i in range(0, len(codes), _DECODE_ROWS):
+            sq_norms[i : i + _DECODE_ROWS] = squared_norms(
+                self._quantizer.decode(codes[i : i + _DECODE_ROWS])
+            )
+        if self._metric == "cosine":  # by which a search divides
+            # A zero vector has no direction, but its rounded one may have some. Unscaled it stays
+            # tiny, and so does its similarity to everything.
+            sq_norms[~vectors.any(axis=1) | (sq_norms == 0)] = 1
+        return codes, sq_norms
 
     def add(self, vector_id: int, vector: ArrayLike) -> int:
         """Insert one vector; return its row. Same checks and code path as add_batch."""
@@ -280,16 +365,30 @@ class VectorStore:
 
     def saved_header(self) -> dict[str, Any]:
         """What a saved index's header says about its store: `count` live vectors in `rows`
-        rows. Version 1 of the format had no tombstones and no `rows`."""
-        return {"dim": self._dim, "metric": self._metric, "count": len(self), "rows": self._size}
+        rows. Version 1 of the format had no tombstones and no `rows`, and files from before int8
+        have no `storage`."""
+        return {
+            "dim": self._dim,
+            "metric": self._metric,
+            "storage": self._storage,
+            "count": len(self),
+            "rows": self._size,
+        }
 
     def saved_arrays(self) -> dict[str, np.ndarray]:
         """The arrays to save, by file name: only the rows in use, dead ones too, as views.
 
         The norms could be computed again, but that means reading every vector, which is what
         a memory-mapped load avoids. The id -> row dict is made again from the ids.
+
+        int8: the codes and their levels. The levels are missing if there was no vector yet.
         """
-        return {"vectors": self.vectors, "sq_norms": self.sq_norms, "ids": self.row_to_id}
+        others = {"sq_norms": self.sq_norms, "ids": self.row_to_id}
+        if self._storage == "float32":
+            return {"vectors": self.data, **others}
+        if self._quantizer is not None:
+            others |= {"code_low": self._quantizer.low, "code_step": self._quantizer.step}
+        return {"codes": self.data, **others}
 
     @classmethod
     def from_saved(cls, header: Mapping[str, Any], arrays: Mapping[str, np.ndarray]) -> Self:
@@ -304,9 +403,18 @@ class VectorStore:
         There is no spare room (capacity = N), so the first add moves everything to new arrays
         in memory, twice as big: all the vectors of a memory-mapped file too.
         """
-        store = cls(header["dim"], header["metric"], initial_capacity=1)
+        storage = header.get("storage", "float32")
+        store = cls(header["dim"], header["metric"], initial_capacity=1, storage=storage)
         n = header.get("rows", header["count"])
-        store._data = check_array(arrays, "vectors", np.float32, (n, store.dim))
+        if storage == "float32":
+            store._data = check_array(arrays, "vectors", np.float32, (n, store.dim))
+        else:
+            store._data = check_array(arrays, "codes", np.uint8, (n, store.dim))
+            if n or "code_low" in arrays:  # otherwise nothing was ever stored
+                store._quantizer = ScalarQuantizer(
+                    check_array(arrays, "code_low", np.float32, (store.dim,)),
+                    check_array(arrays, "code_step", np.float32, (store.dim,)),
+                )
         store._sq_norms = check_array(arrays, "sq_norms", np.float32, (n,))
         store._row_to_id = check_array(arrays, "ids", np.int64, (n,))
         ids = store._row_to_id
@@ -351,5 +459,6 @@ class VectorStore:
             raise KeyError(f"id {vector_id} is not in the store") from None
 
     def get(self, vector_id: int) -> np.ndarray:
-        """A copy of the stored vector (unit length for a cosine store). KeyError if missing."""
-        return self._data[self.row_of(vector_id)].copy()
+        """A copy of the stored vector (unit length for a cosine store, rounded for int8). KeyError
+        if missing."""
+        return self.take([self.row_of(vector_id)])[0]

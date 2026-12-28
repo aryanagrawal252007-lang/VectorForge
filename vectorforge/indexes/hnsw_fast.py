@@ -35,9 +35,23 @@ METRIC_CODES = {"l2": L2, "cosine": COSINE, "dot": DOT}
 class Space(NamedTuple):
     """The stored vectors and how to compare them."""
 
-    X: np.ndarray  # (N, D) float32, unit length for cosine
-    sq_norms: np.ndarray  # (N,) float32, ||x||^2
+    X: np.ndarray  # (N, D) float32, unit length for cosine; or uint8 codes (vectorforge.quantize)
+    sq_norms: np.ndarray  # (N,) float32, ||x||^2 of the vectors, or of what the codes stand for
     metric: int  # L2, COSINE or DOT
+    low: np.ndarray  # (D,) float32: a code c stands for low + c x step; empty if X holds floats
+    step: np.ndarray  # (D,) float32, or empty
+
+
+class Query(NamedTuple):
+    """What a walk compares stored rows with: q . x = offset + weights . row, for floats and codes.
+
+    For floats the weights are the query itself and the offset is 0. For codes the scaling is done
+    here once, and not again for every stored vector (ScalarQuantizer.weights).
+    """
+
+    weights: np.ndarray  # (D,) float32
+    offset: np.float32
+    sq_norm: float  # ||q||^2, used by L2 only
 
 
 class Seen(NamedTuple):
@@ -79,26 +93,70 @@ def _dot(a: np.ndarray, b: np.ndarray) -> np.float32:
     a + (b + c) in the last digit. With it, SIMD instructions add several at once.
     `contract` allows multiply-and-add in one instruction, and `nsz` ignores the sign of zero.
     The other fastmath flags stay off: they assume there is never an inf or a NaN.
+
+    b can also be uint8 codes. Numba makes a second version for them, in which the conversion to
+    float32 is a real one. Without it, float32 x uint8 would be computed in float64.
     """
     total = np.float32(0)
     for i in range(a.shape[0]):
-        total += a[i] * b[i]
+        total += a[i] * np.float32(b[i])
+    return total
+
+
+@njit(cache=True, fastmath={"reassoc", "nsz", "contract"})
+def _dot_decoded(a: np.ndarray, b: np.ndarray, low: np.ndarray, step: np.ndarray) -> np.float32:
+    """The dot product of the vectors that two rows of codes stand for, without storing them."""
+    total = np.float32(0)
+    for i in range(a.shape[0]):
+        total += (low[i] + step[i] * np.float32(a[i])) * (low[i] + step[i] * np.float32(b[i]))
     return total
 
 
 @njit(cache=True)
-def distance_to(query: np.ndarray, q_sq: float, space: Space, row: int) -> np.float32:
-    """Distance from the query to one stored vector, smaller = more similar. O(D).
-
-    The same formulas as flat.store_distances. The query is unit length for cosine;
-    q_sq = ||query||^2 is used by L2 only.
-    """
-    dot = _dot(query, space.X[row])
-    if space.metric == L2:
-        return np.float32(max(q_sq - 2 * dot + space.sq_norms[row], 0.0))
-    if space.metric == COSINE:
+def _distance(dot: np.float32, a_sq: float, b_sq: float, metric: int) -> np.float32:
+    """From a . b, ||a||^2 and ||b||^2 to the distance: the formulas of flat.store_distances."""
+    if metric == L2:
+        return np.float32(max(a_sq - 2 * dot + b_sq, 0.0))
+    if metric == COSINE:
         return np.float32(1 - min(max(dot, -1.0), 1.0))
     return np.float32(-dot)
+
+
+@njit(cache=True)
+def make_query(vector: np.ndarray, sq_norm: float, space: Space) -> Query:
+    """Get a float32 vector (unit length for cosine) ready to be compared with stored rows."""
+    if len(space.step):
+        return Query(vector * space.step, _dot(vector, space.low), sq_norm)
+    return Query(vector, np.float32(0), sq_norm)
+
+
+@njit(cache=True)
+def distance_to(query: Query, space: Space, row: int) -> np.float32:
+    """Distance from the query to one stored vector, smaller = more similar. O(D)."""
+    dot = query.offset + _dot(query.weights, space.X[row])
+    if space.metric == COSINE and len(space.step):  # decoded vectors are not exactly unit length
+        dot /= np.sqrt(space.sq_norms[row])
+    return _distance(dot, query.sq_norm, space.sq_norms[row], space.metric)
+
+
+@njit(cache=True)
+def distance_between(space: Space, a: int, b: int) -> np.float32:
+    """Distance between two stored vectors. O(D), but slower for codes: both have to be decoded."""
+    if len(space.step):
+        dot = _dot_decoded(space.X[a], space.X[b], space.low, space.step)
+        if space.metric == COSINE:
+            dot /= np.sqrt(space.sq_norms[a]) * np.sqrt(space.sq_norms[b])
+    else:
+        dot = _dot(space.X[a], space.X[b])
+    return _distance(dot, space.sq_norms[a], space.sq_norms[b], space.metric)
+
+
+@njit(cache=True, nogil=True)
+def code_dots(weights: np.ndarray, codes: np.ndarray, dots: np.ndarray) -> None:
+    """weights (Q, D) x codes (N, D) into dots (Q, N): brute force on codes, for FlatIndex."""
+    for q in range(len(weights)):
+        for row in range(len(codes)):
+            dots[q, row] = _dot(weights[q], codes[row])
 
 
 @njit(cache=True)
@@ -132,7 +190,7 @@ def _place(
 
 @njit(cache=True)
 def walk_layer(
-    query: np.ndarray, q_sq: float, space: Space, graph: GraphArrays, seen: Seen,
+    query: Query, space: Space, graph: GraphArrays, seen: Seen,
     entry: np.ndarray, ef: int, layer: int,
 ) -> tuple[np.ndarray, np.ndarray]:  # fmt: skip
     """hnsw.search_layer, compiled: the ef nearest nodes a best-first walk finds, nearest first.
@@ -155,7 +213,7 @@ def walk_layer(
     for e in entry:
         if seen.marks[e] != walk:  # skips repeated entry points
             seen.marks[e] = walk
-            _, n = _place(nodes, dists, expanded, n, e, distance_to(query, q_sq, space, e))
+            _, n = _place(nodes, dists, expanded, n, e, distance_to(query, space, e))
 
     i = 0  # everything before i is expanded
     while i < n:
@@ -169,7 +227,7 @@ def walk_layer(
             e = links[row, j]
             if seen.marks[e] != walk:
                 seen.marks[e] = walk
-                d = distance_to(query, q_sq, space, e)
+                d = distance_to(query, space, e)
                 place, n = _place(nodes, dists, expanded, n, e, d)
                 nearest_new = min(nearest_new, place)
         i = nearest_new  # go back if a neighbour landed before i
@@ -178,7 +236,7 @@ def walk_layer(
 
 @njit(cache=True)
 def walk_filtered(
-    query: np.ndarray, q_sq: float, space: Space, graph: GraphArrays, seen: Seen,
+    query: Query, space: Space, graph: GraphArrays, seen: Seen,
     entry: int, ef: int, allowed: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:  # fmt: skip
     """hnsw.search_layer with `allowed`, compiled: on layer 0, from one entry point.
@@ -190,7 +248,7 @@ def walk_filtered(
     nodes, dists = np.empty(ef, dtype=np.int64), np.empty(ef, dtype=np.float32)
     unused, n = np.zeros(ef, dtype=np.bool_), 0  # _place wants marks for expanded nodes
     seen.marks[entry] = walk
-    d = distance_to(query, q_sq, space, entry)
+    d = distance_to(query, space, entry)
     if allowed[entry]:
         _, n = _place(nodes, dists, unused, n, entry, d)
     heap = [(d, np.int64(entry))]
@@ -204,7 +262,7 @@ def walk_filtered(
             if seen.marks[e] == walk:
                 continue
             seen.marks[e] = walk
-            d = distance_to(query, q_sq, space, e)
+            d = distance_to(query, space, e)
             if n == ef and (d, e) > (dists[n - 1], nodes[n - 1]):
                 continue
             heapq.heappush(heap, (d, e))
@@ -242,7 +300,7 @@ def pick_links(
 def _far_from_all(space: Space, node: int, d: np.float32, kept: np.ndarray) -> bool:
     """Is `node` at least as far from every kept link as from the node choosing (d)?"""
     for r in kept:
-        if not distance_to(space.X[node], space.sq_norms[node], space, r) >= d:
+        if not distance_between(space, node, r) >= d:
             return False
     return True
 
@@ -263,7 +321,7 @@ def _link_back(
     cand, cand_d = np.empty(limit + 1, dtype=np.int64), np.empty(limit + 1, dtype=np.float32)
     for i in range(limit + 1):
         other = np.int64(links[row, i]) if i < limit else np.int64(node)
-        d = distance_to(space.X[e], space.sq_norms[e], space, other)
+        d = distance_between(space, e, other)
         j = i
         while j > 0 and (d, other) < (cand_d[j - 1], cand[j - 1]):
             cand[j], cand_d[j] = cand[j - 1], cand_d[j - 1]
@@ -294,12 +352,17 @@ def insert_node(
     was added. Greedy walks lead down to its level; then, on each of its layers, a wide walk
     finds candidates, m of them become its links, and each of those links back.
     """
-    query, q_sq = space.X[node].copy(), np.float64(space.sq_norms[node])
+    vector = space.X[node].astype(np.float32)  # a copy
+    if len(space.step):
+        vector = space.low + space.step * vector
+        if space.metric == COSINE:
+            vector /= np.sqrt(space.sq_norms[node])
+    query = make_query(vector, np.float64(space.sq_norms[node]), space)
     entry = np.array([entry_point], dtype=np.int64)
     for layer in range(top, level, -1):
-        entry = walk_layer(query, q_sq, space, graph, seen, entry, 1, layer)[0]
+        entry = walk_layer(query, space, graph, seen, entry, 1, layer)[0]
     for layer in range(min(top, level), -1, -1):
-        cand, cand_d = walk_layer(query, q_sq, space, graph, seen, entry, ef_construction, layer)
+        cand, cand_d = walk_layer(query, space, graph, seen, entry, ef_construction, layer)
         chosen = pick_links(space, cand, cand_d, m, heuristic)
         _set_links(graph, node, layer, chosen)
         for e in chosen:
@@ -372,7 +435,7 @@ def _fill_gaps(
     cand = np.sort(cand[:c])
     cand_d = np.empty(c, dtype=np.float32)
     for i in range(c):
-        cand_d[i] = distance_to(space.X[node], space.sq_norms[node], space, cand[i])
+        cand_d[i] = distance_between(space, node, cand[i])
     # Sorted by node before, and mergesort keeps that order among equal distances.
     for i in np.argsort(cand_d, kind="mergesort"):
         if n == limit:
@@ -416,15 +479,15 @@ def search_rows(
     and graph, and writes only to `seen`, `rows` and `dists`, which no other thread may use.
     """
     for i in range(len(queries)):
-        query = queries[i]
-        q_sq = np.float64(_dot(query, query))
+        vector = queries[i]
+        query = make_query(vector, np.float64(_dot(vector, vector)), space)
         entry = np.array([entry_point], dtype=np.int64)
         for layer in range(top, 0, -1):
-            entry = walk_layer(query, q_sq, space, graph, seen, entry, 1, layer)[0]
+            entry = walk_layer(query, space, graph, seen, entry, 1, layer)[0]
         if len(allowed):
-            found, d = walk_filtered(query, q_sq, space, graph, seen, entry[0], ef, allowed)
+            found, d = walk_filtered(query, space, graph, seen, entry[0], ef, allowed)
         else:
-            found, d = walk_layer(query, q_sq, space, graph, seen, entry, ef, 0)
+            found, d = walk_layer(query, space, graph, seen, entry, ef, 0)
         n = min(k, len(found))
         rows[i, :n] = found[:n]
         dists[i, :n] = d[:n]

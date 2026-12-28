@@ -35,6 +35,7 @@ else:
 # name -> (make an empty index, load a saved one): HNSW once per version of its inner loops
 KINDS = {
     "flat": (lambda metric: FlatIndex(DIM, metric), FlatIndex.load),
+    "flat, int8": (lambda metric: FlatIndex(DIM, metric, storage="int8"), FlatIndex.load),
     "ivf": (lambda metric: IVFIndex(DIM, metric, nlist=9, nprobe=3, seed=5), IVFIndex.load),
     "lsh": (lambda metric: LSHIndex(DIM, metric, 4, 6, n_probes=2, seed=5), LSHIndex.load),
 }
@@ -43,6 +44,11 @@ for _c in COMPILED:
         lambda metric, c=_c: HNSWIndex(DIM, metric, m=4, ef_construction=20, seed=5, compiled=c),
         lambda path, mmap=False, c=_c: HNSWIndex.load(path, mmap=mmap, compiled=c),
     )
+
+KINDS["hnsw, int8"] = (
+    lambda metric: HNSWIndex(DIM, metric, m=4, ef_construction=20, seed=5, storage="int8"),
+    HNSWIndex.load,
+)
 
 rng = np.random.default_rng(0)
 X = rng.standard_normal((N, DIM), dtype=np.float32)
@@ -177,6 +183,10 @@ def test_an_empty_index_can_be_saved_and_used_after_loading(tmp_path, kind, mmap
     assert (loaded.search_batch(QUERIES, 3)[0] == -1).all()
     if kind == "ivf":
         assert not loaded.is_trained and loaded.nlist == 9
+        loaded.build(IDS, X)
+    elif kind.endswith("int8"):  # not trained yet either: the range of the values is unknown
+        with pytest.raises(RuntimeError, match="call build"):
+            loaded.add(IDS, X)
         loaded.build(IDS, X)
     else:
         for i in range(N):  # one at a time: growing from a capacity of 0

@@ -1492,3 +1492,47 @@ none.
 neighbours are at similar angles (26 to 41 degrees), so averaging the formula over them changes little here (less than
 0.01). On real text it may matter more. Timings of the same setting in Result 2 and Result 3 differ by up to 9%, so
 smaller differences in time mean little in a single row; that extra tables are faster in all 15 rows means more.
+
+## E14. Scalar int8 quantization: Flat and HNSW (step 25)
+
+**Question.** Every number of a stored vector is rounded to one of 256 levels between the smallest and the largest value
+of its dimension, and kept in 1 byte instead of 4. What does that do to memory, to the time per query and to recall, for
+brute force and for HNSW?
+
+**Predictions** (written before any code of the step; 128 dimensions, l2, recall@10, one query at a time, 1 thread):
+
+1. The rounding error is never more than half a step, and on average (root mean square) step / sqrt(12) = 0.29 steps.
+2. Flat at 100K: recall 0.96 to 0.98 on both datasets. All true top 10 are in the int8 top 20.
+3. Memory at 100K: Flat 64.0 → 25.6 MB (2.5 times less), HNSW 79.3 → 40.9 MB (1.9 times). Only the vectors shrink 4 times;
+   ids, norms and links stay.
+4. Flat, one query at a time: int8 is 2 to 4 times faster than float32 at 100K, because the time goes into reading
+   memory. At 10K, where the vectors (5 MB) fit into the processor's cache, it is less than 1.5 times faster.
+5. Flat, 32 queries at a time: nearly no gain at 100K (between 0.8 and 1.2 times). One matrix multiply already uses
+   every vector for many queries once it is in the cache.
+6. HNSW at 100K, clustered: with ef_search 50 the int8 recall is at most 0.02 lower. With a larger ef_search it does not
+   go above the recall of int8 brute force, about 0.97, however long it searches.
+7. HNSW searches take 10 to 30% less time at 100K: a vector is 2 cache lines (of 64 bytes) instead of 8.
+8. Building HNSW takes up to 1.5 times as long, because choosing links compares two stored vectors, and both have to be
+   converted back.
+9. One vector with the value 100 in every dimension lowers the recall of Flat on clustered data to about 0.7.
+
+1 is arithmetic and 3 is counting. 2, 4 (only 100K) and 9 were informed by a trial with NumPy on 200 queries, with a
+browser open. 5 to 8 are guesses.
+
+**Trials** (clustered and random data at 100K, 200 to 500 queries, a browser open: the recalls are reliable, the times are
+rough). Brute force on codes, recall@10 against float32:
+
+| what | clustered | random |
+|---|---:|---:|
+| l2 | 0.969 | 0.977 |
+| cosine | 0.968 | 0.980 |
+| cosine, without dividing by the rounded vector's length | 0.946 | 0.979 |
+| l2, one range for all dimensions | 0.965 | |
+| l2, 4 bits instead of 8 | 0.613 | |
+| l2, ranges stretched by one vector with the value 100 in every dimension | 0.707 | |
+
+For l2, all true top 10 were among the int8 top 20 on both datasets. All dot products of one query with 100K vectors take
+about 0.7 ms with codes and 2.4 ms with float32; with 32 queries at a time it is 0.41 and 0.36 ms per query.
+
+**Results.** Not measured yet: only the trials above, and a quick run of the script on 2K vectors. Nothing is known yet about
+HNSW on codes at 100K (predictions 6 to 8). `python benchmarks/bench_int8.py` writes the results (roughly 2 min).

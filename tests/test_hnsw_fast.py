@@ -104,16 +104,21 @@ def test_distance_to_agrees_with_store_distances(metric):
     sq_norms = squared_norms(X)
     expected = store_distances(query[None], X, sq_norms, metric)[0]
     q = normalize(query) if metric == "cosine" else query
-    space = hnsw_fast.Space(X, sq_norms, hnsw_fast.METRIC_CODES[metric])
-    got = [hnsw_fast.distance_to(q, float(squared_norms(q)), space, row) for row in range(50)]
+    none = np.empty(0, dtype=np.float32)
+    space = hnsw_fast.Space(X, sq_norms, hnsw_fast.METRIC_CODES[metric], none, none)
+    prepared = hnsw_fast.make_query(q, float(squared_norms(q)), space)
+    got = [hnsw_fast.distance_to(prepared, space, row) for row in range(50)]
     np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
 
 
 def test_l2_distance_to_itself_is_never_negative():
     X = np.random.default_rng(5).normal(scale=100, size=(200, 64)).astype(np.float32)
-    space = hnsw_fast.Space(X, squared_norms(X), hnsw_fast.L2)
-    assert min(hnsw_fast.distance_to(x, float(squared_norms(x)), space, i)
-               for i, x in enumerate(X)) >= 0  # fmt: skip
+    none = np.empty(0, dtype=np.float32)
+    space = hnsw_fast.Space(X, squared_norms(X), hnsw_fast.L2, none, none)
+    for i, x in enumerate(X):
+        query = hnsw_fast.make_query(x, float(squared_norms(x)), space)
+        assert hnsw_fast.distance_to(query, space, i) >= 0
+        assert hnsw_fast.distance_between(space, i, i) >= 0
 
 
 @pytest.mark.parametrize("ef", [1, 3, 25, 400])
@@ -125,9 +130,9 @@ def test_walk_layer_returns_what_search_layer_returns(ef):
     for query in vectors[:20] + 1:
         expected = search_layer(index.graph, index._distances_to(query), entry, ef, 0)
         with index._borrow_marks() as seen:
-            got = hnsw_fast.walk_layer(
-                query, float(query @ query), *index._compiled_state(), seen, entry, ef, 0
-            )
+            space, graph = index._compiled_state()
+            prepared = hnsw_fast.make_query(query, float(query @ query), space)
+            got = hnsw_fast.walk_layer(prepared, space, graph, seen, entry, ef, 0)
         np.testing.assert_array_equal(got[0], expected[0])
         np.testing.assert_array_equal(got[1], expected[1])
 

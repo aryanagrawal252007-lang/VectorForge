@@ -23,11 +23,15 @@ N, DIM = 2_000, 24
 DATA = make_clustered(N, DIM, n_queries=150, seed=5)
 KINDS = {
     "flat": lambda metric: FlatIndex(DIM, metric),
+    "flat, int8": lambda metric: FlatIndex(DIM, metric, storage="int8"),
     "ivf": lambda metric: IVFIndex(DIM, metric, nlist=40, nprobe=4),
     "lsh": lambda metric: LSHIndex(DIM, metric, n_tables=6, n_bits=9, n_probes=3),
     "hnsw": lambda metric: HNSWIndex(DIM, metric, m=8, ef_construction=40, ef_search=30),
     "hnsw in Python": lambda metric: HNSWIndex(
         DIM, metric, m=4, ef_construction=10, ef_search=15, compiled=False
+    ),
+    "hnsw, int8": lambda metric: HNSWIndex(
+        DIM, metric, m=8, ef_construction=40, ef_search=30, storage="int8"
     ),
 }
 
