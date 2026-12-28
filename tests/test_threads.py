@@ -16,6 +16,7 @@ from vectorforge.indexes.flat import FlatIndex
 from vectorforge.indexes.hnsw import HNSWIndex
 from vectorforge.indexes.ivf import IVFIndex
 from vectorforge.indexes.kmeans import assign, kmeans, update_centroids
+from vectorforge.indexes.lsh import LSHIndex
 from vectorforge.threads import run_chunks
 
 N, DIM = 2_000, 24
@@ -23,6 +24,7 @@ DATA = make_clustered(N, DIM, n_queries=150, seed=5)
 KINDS = {
     "flat": lambda metric: FlatIndex(DIM, metric),
     "ivf": lambda metric: IVFIndex(DIM, metric, nlist=40, nprobe=4),
+    "lsh": lambda metric: LSHIndex(DIM, metric, n_tables=6, n_bits=9, n_probes=3),
     "hnsw": lambda metric: HNSWIndex(DIM, metric, m=8, ef_construction=40, ef_search=30),
     "hnsw in Python": lambda metric: HNSWIndex(
         DIM, metric, m=4, ef_construction=10, ef_search=15, compiled=False
@@ -258,7 +260,7 @@ def test_marks_come_back_after_an_error():
     assert len(index._marks) == 1
 
 
-@pytest.fixture(scope="module", params=["flat", "ivf", "hnsw"])
+@pytest.fixture(scope="module", params=["flat", "ivf", "hnsw", "lsh"])
 def engine(request):
     """Vector i has {"rank": i, "even": ..., "group": ...}; more filters than the engine keeps."""
     engine = VectorForge(built_once(request.param))

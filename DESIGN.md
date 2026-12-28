@@ -1047,3 +1047,77 @@ but the cores.
 
 **OpenBLAS has threads of its own** for large matrix multiplies. Together with ours there are more threads than
 cores. So set `OPENBLAS_NUM_THREADS=1` before Python starts when using `n_threads` > 1.
+
+## LSHIndex: random hyperplanes (step 24)
+
+`vectorforge/indexes/lsh.py`: `LSHIndex(dim, metric, n_tables=16, n_bits=12, n_probes=3)`, or `index="lsh"` in the
+engine. Measured in E13 (`benchmarks/bench_lsh.py`).
+
+**The idea.** A random plane through the origin gives every vector one bit: on which side it lies, `dot(r, x) >= 0`.
+It separates two vectors only if it passes through the angle between them, so they get the same bit with probability
+1 - angle / pi. b planes make a code of b bits, and a bucket is all vectors with the same code. A search scores the
+vectors that share a bucket with the query in at least one of L tables, with exact distances.
+
+| | formula | 8 degrees apart | 90 degrees apart |
+|---|---|---:|---:|
+| one bit is the same | p = 1 - angle / pi | 0.955 | 0.5 |
+| all 8 bits are | p^8 | 0.69 | 0.004 |
+| in at least 1 of 4 tables | 1 - (1 - p^8)^4 | 0.99 | 0.016 |
+
+More bits make the buckets smaller (faster, but more is missed), more tables find more (and cost memory).
+
+- **Normal random numbers for the planes**, because they favour no direction. Uniform numbers from -1 to 1 favour the
+  corners of the cube, and the formula would not hold.
+- **Planes of length 1.** The length does not change the side, but this makes the dot product the distance from the
+  plane. Multi-probe compares these distances.
+- **Multi-probe** (`n_probes` > 1). A query close to a plane could just as well be on its other side. So a search also
+  looks into the buckets whose code differs in one bit, starting with the bit whose plane is closest. *Not chosen:*
+  also flipping two bits at once, in order of the summed squared distances. That would find more: with 8 extra buckets
+  of 12 bits, one table holds 39% of the true neighbours instead of 33% (clustered, 100K; about half of the best 8 are
+  then pairs). Single flips need two lines of code and no search for the best sets, so we start with those.
+- **3 buckets per table by default**, because more buckets cost time but no memory. The default was 1 until E13 showed
+  what that misses. *Not chosen:* 16 bits with 9 buckets, which is faster at 100K, but finds fewer than 10 results for
+  many queries when only 1,000 vectors are stored.
+- **The origin for l2 is the mean of the data.** l2 neighbours stay the same when all points move together, but angles
+  seen from 0 do not. `build` measures the mean once. Queries and vectors added later use the same one, and it is saved
+  with the planes: with another origin the same vector would get another code and never be found. If the data moves far
+  away later, build again. Cosine keeps 0 as the origin, because its angles are measured from there and subtracting
+  anything would change them. An l2 index that was only ever added to uses 0: if its vectors all lie far away on one
+  side, searches are right but slow. For dot the code ignores the length of a vector, so recall is lower. *Not
+  chosen:* adding a coordinate that makes all lengths equal; it needs the largest length in advance.
+- **One sorted array for all tables.** A key is the table number in the high bits of a uint32 and the code below it (at
+  most 24 bits, 256 tables). The entries of a bucket are neighbours in it, and one binary search finds the buckets
+  of all tables: 8 bytes per vector per table. *Not chosen:* a Python dict of lists per table (measured: 41 to
+  195 bytes per entry, so 5 to 24 times the memory), or a place for every possible code (2^20 places per table for 20
+  bits, nearly all empty).
+- **`add` merges into that array**, which moves memory in proportion to N x L. So add in batches. The result is the
+  same, entry by entry, as building at once (tested).
+- **Fewer than k results are possible**, however many vectors are stored: nothing else was in the buckets. A plain
+  search pads them, like every index does. *Not chosen:* falling back to brute force, which would hide a bad setting
+  behind slow searches. A filtered search does fall back, because the interface promises k results there. It
+  also scores everything that passes if that is no more than the search found before filtering.
+- **Duplicates.** A close neighbour is in many of the buckets but must be scored once. Sorting the rows and dropping
+  repeats takes 60 us for 9,500 entries. `np.unique` took 656 us (NumPy 2.5 uses a hash table), almost half the search.
+- **Saved:** the planes (another NumPy version could draw others from the same seed), the origin, and every row's keys.
+  Loading sorts them again.
+
+**What E13 measured** (100K x 128, l2, recall@10, one query at a time, 1 thread):
+
+- The formula, averaged over every true neighbour's own angle, is at most 0.033 away from the measured recall.
+- Multi-probe saves memory, not time. For a recall of 0.955 with 16 bits: 16 tables with 9 buckets each take 12.9 MB and
+  0.26 ms, 74 tables with 1 bucket each take 59.8 MB and 0.24 ms.
+- 16 tables of 12 bits, all with 12.9 MB: 1 bucket per table has a recall of 0.811 (0.22 ms), 3 buckets 0.980
+  (0.35 ms), 9 buckets 0.999 (0.66 ms).
+- On random data nothing helps: the only setting above 0.90 scans 67% of the vectors and is slower than brute force.
+
+**Against IVF and HNSW.** The planes know nothing about the data. That means no training, simple inserts and a formula
+for the recall, but a weaker index than one made from the data (E13, clustered):
+
+| | recall@10 | ms | memory beyond the vectors | build |
+|---|---:|---:|---:|---:|
+| LSH, 32 tables, 16 bits, 3 buckets | 0.962 | 0.26 | 25.9 MB | 0.52 s |
+| IVF, nprobe 4 | 1.000 | 0.26 | 1.7 MB | 2.42 s |
+| HNSW, ef_search 50 | 0.957 | 0.09 | 15.3 MB | 9.23 s |
+
+So LSH is for data that changes all the time and must be searchable at once, or when a predictable recall matters
+more than speed. For the RAG demo HNSW and IVF are the better choices.

@@ -14,6 +14,7 @@ from vectorforge.indexes.flat import FlatIndex
 from vectorforge.indexes.hnsw import HNSWIndex, search_layer
 from vectorforge.indexes.hnsw_graph import LayeredGraph
 from vectorforge.indexes.ivf import IVFIndex
+from vectorforge.indexes.lsh import LSHIndex
 from vectorforge.persistence import HEADER, IndexFileError
 
 METRICS = ["l2", "cosine", "dot"]
@@ -26,10 +27,12 @@ except ImportError:
 else:
     COMPILED = [False, True]
 
-# With these settings every index can find everything: all cells probed, ef_search above N.
+# With these settings every index can find everything: all cells probed, ef_search above N, and with
+# one bit per code both buckets of a table.
 KINDS = {
     "flat": lambda metric="l2", dim=DIM: FlatIndex(dim, metric),
     "ivf": lambda metric="l2", dim=DIM: IVFIndex(dim, metric, nlist=CELLS, nprobe=CELLS),
+    "lsh": lambda metric="l2", dim=DIM: LSHIndex(dim, metric, n_tables=3, n_bits=1, n_probes=2),
 } | {
     f"hnsw, {'compiled' if c else 'python'}": lambda metric="l2", dim=DIM, c=c: HNSWIndex(
         dim, metric, m=16, ef_construction=60, ef_search=500, compiled=c
@@ -97,7 +100,7 @@ def test_always_k_results_that_pass(kind):
     centres = draw.standard_normal((20, DIM), dtype=np.float32)
     vectors, cluster = gaussian_mixture(1_200, centres, 0.3, draw)
     queries, _ = gaussian_mixture(40, centres, 0.3, draw)
-    index = KINDS[kind]()
+    index = KINDS[kind]() if kind != "lsh" else LSHIndex(DIM, n_tables=2, n_bits=9, n_probes=1)
     index.build(np.arange(1_200), vectors)
     if isinstance(index, IVFIndex):
         index.nprobe = 1

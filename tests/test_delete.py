@@ -14,6 +14,7 @@ from vectorforge.indexes.flat import FlatIndex
 from vectorforge.indexes.hnsw import HNSWIndex
 from vectorforge.indexes.hnsw_graph import LayeredGraph
 from vectorforge.indexes.ivf import IVFIndex
+from vectorforge.indexes.lsh import LSHIndex
 from vectorforge.persistence import HEADER, IndexFileError
 from vectorforge.store import VectorStore
 
@@ -27,10 +28,12 @@ except ImportError:
 else:
     COMPILED = [False, True]
 
-# With these settings every index can find everything: all cells probed, ef_search above N.
+# With these settings every index can find everything: all cells probed, ef_search above N, and with
+# one bit per code both buckets of a table.
 KINDS = {
     "flat": lambda metric="l2": FlatIndex(DIM, metric),
     "ivf": lambda metric="l2": IVFIndex(DIM, metric, nlist=CELLS, nprobe=CELLS),
+    "lsh": lambda metric="l2": LSHIndex(DIM, metric, n_tables=3, n_bits=1, n_probes=2),
 } | {
     f"hnsw, {'compiled' if c else 'python'}": lambda metric="l2", c=c: HNSWIndex(
         DIM, metric, m=6, ef_construction=40, ef_search=500, compiled=c

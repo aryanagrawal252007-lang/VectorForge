@@ -1300,3 +1300,195 @@ times faster with 4 threads and 4.7 times with 8, and 8 matrix multiplies 2.8 an
 
 **Results.** Not measured yet: only a quick trial of the script on 2K vectors was run. `python benchmarks/bench_threads.py`
 (about 2 min) writes them.
+
+## E13. LSH: tables, bits and multi-probe (step 24)
+
+**Question.** How do recall, latency and memory depend on the number of tables L and of bits b? Does the formula
+1 - (1 - p^b)^L, with p = 1 - angle / pi, predict the recall? What does multi-probe add, which also looks into the
+buckets whose code differs in one uncertain bit? How does LSH compare with IVF and HNSW?
+
+**Predictions** (written before any LSH code; 100K x 128, recall@10, one query at a time; L = 1, 4, 8, 16, 32 tables,
+b = 8, 12, 16, 20 bits; multi-probe = 9 buckets per table instead of 1).
+
+The formula, with the angles measured in our data (200 queries): expected recall / vectors scanned per query.
+
+| data | b | L = 1 | L = 4 | L = 8 | L = 16 | L = 32 |
+|---|---:|---:|---:|---:|---:|---:|
+| clustered | 8 | 0.21 / 580 | 0.60 / 2,170 | 0.84 / 4,060 | 0.97 / 7,438 | 1.00 / 13,504 |
+| clustered | 12 | 0.10 / 93 | 0.33 / 346 | 0.55 / 637 | 0.79 / 1,107 | 0.95 / 1,801 |
+| clustered | 16 | 0.04 / 28 | 0.16 / 106 | 0.30 / 201 | 0.50 / 365 | 0.75 / 613 |
+| clustered | 20 | 0.02 / 10 | 0.08 / 41 | 0.15 / 80 | 0.27 / 153 | 0.47 / 280 |
+| random | 8 | 0.02 / 426 | 0.07 / 1,692 | 0.13 / 3,350 | 0.24 / 6,566 | 0.42 / 12,617 |
+| random | 12 | 0.00 / 30 | 0.01 / 120 | 0.02 / 239 | 0.03 / 477 | 0.07 / 951 |
+| random | 16 | 0.00 / 2 | 0.00 / 9 | 0.00 / 18 | 0.00 / 35 | 0.01 / 70 |
+| random | 20 | 0.00 / 0 | 0.00 / 1 | 0.00 / 1 | 0.00 / 3 | 0.00 / 5 |
+
+1. Without multi-probe, the measured recall is within 0.05 of this table at every setting.
+2. The time per query is 0.05 to 0.1 ms plus about 0.1 us per vector scanned, as for IVF (E5).
+3. Clustered data, recall >= 0.95: the fastest LSH setting is 3 to 10 times faster than brute force, and at least 1.5
+   times slower than IVF and HNSW at the same recall.
+4. Random data: no setting reaches 0.90, with or without multi-probe.
+5. 9 buckets per table give as much recall as about 3 times as many tables with 1 bucket each.
+6. With 8 bits multi-probe is not worth it: at equal recall, more tables scan fewer vectors. The fastest setting for
+   recall >= 0.90 on clustered data uses multi-probe with 12 or 16 bits.
+7. Building takes less than 1 s at every setting, so less than IVF (3.75 s at 100K).
+8. Memory: 8 bytes per vector per table. 32 tables add 25.6 MB to the 64 MB of the vectors, 40%.
+9. With 20 bits and 1 table more than half of the queries on clustered data get fewer than 10 results.
+
+1, 3, 4 and 8 follow from the table or by counting; 2, 5, 6, 7 and 9 are guesses.
+
+Added later, before the full run but after a trial (all settings on 2K vectors, four settings on 100K), when the sweep
+got 2, 3 and 5 buckets per table and a comparison at equal recall:
+
+10. Each extra bucket helps less than the one before it, at every number of bits, because the bits are flipped in the
+    order of their doubt.
+11. At equal recall with 12 or 16 bits, 9 buckets per table need at most a third of the memory of extra tables, and the
+    time per query is within 25%.
+12. At equal recall with 8 bits, multi-probe is at least 1.5 times slower than extra tables.
+
+**Setup.** 100K x 128, clustered (100 clusters) and random, seed 0, l2, k = 10, 1,000 queries, each asked once and
+alone. Every index uses 1 thread, to build and to search: one BLAS thread, no `n_threads`, and one performance core
+for the whole program. IVF has 256 cells and HNSW its default settings, both built and measured in the same run.
+Clustered data gets 1, 2, 3, 5 and 9 buckets per table, random data 1 and 9.
+
+- *The formula* is computed for each true neighbour at its own angle, and then averaged over all neighbours of all
+  queries. The formula at the average angle would be something else: for 16 bits, 1 table and two neighbours at 10
+  and 60 degrees it says 0.03, but the two are found with probability 0.40 and 0.002, on average 0.20.
+- *Equal recall:* for a multi-probe setting the formula says how many tables with 1 bucket each have the same
+  recall. That index is built too, and the two are timed one right after the other.
+- Brute force: 2.81 ms per query before the sweep on clustered data and 2.80 after it; 2.79 and 2.75 on random data.
+
+**Command.** `python benchmarks/bench_lsh.py` (227 s) → `benchmarks/results/lsh.csv`, `lsh_equal.csv`,
+`lsh_bits.csv`, `benchmarks/plots/lsh.png`.
+
+**Result 1: tables and bits, 1 bucket per table, clustered** (recall@10 / vectors scanned / ms per query):
+
+| b | L = 1 | L = 4 | L = 8 | L = 16 | L = 32 |
+|---:|---:|---:|---:|---:|---:|
+| 8 | 0.209 / 590 / 0.13 | 0.618 / 2,179 / 0.30 | 0.857 / 4,117 / 0.48 | 0.976 / 7,595 / 0.99 | 0.999 / 13,359 / 1.77 |
+| 12 | 0.092 / 95 / 0.06 | 0.336 / 367 / 0.10 | 0.583 / 687 / 0.16 | 0.811 / 1,146 / 0.22 | 0.954 / 1,771 / 0.29 |
+| 16 | 0.041 / 26 / 0.05 | 0.178 / 121 / 0.06 | 0.312 / 219 / 0.08 | 0.512 / 377 / 0.11 | 0.752 / 620 / 0.16 |
+| 20 | 0.020 / 11 / 0.05 | 0.086 / 45 / 0.05 | 0.155 / 84 / 0.06 | 0.278 / 154 / 0.08 | 0.472 / 280 / 0.10 |
+
+- *The formula predicts the recall:* measured minus formula is between -0.004 and +0.033 on clustered data and
+  between -0.001 and +0.006 on random data. The vectors scanned are within 14% of it,
+  wherever it expects at least 10.
+- *One bit:* over 20 million pairs per dataset, the share of equal bits is within 0.006 of 1 - angle / pi in every
+  step of 10 degrees.
+- *Memory:* 8 bytes per vector per table, so 0.8 MB per table. *Building:* 0.06 s for 1 table, 0.40 to 0.57 s for 32.
+
+![Recall by tables, by memory, and against IVF and HNSW](benchmarks/plots/lsh.png)
+
+**Result 2: more buckets per table, 16 tables, clustered** (recall@10 / ms per query; the memory is 12.9 MB
+everywhere, because more buckets need no more of it):
+
+| b | 1 bucket | 2 | 3 | 5 | 9 |
+|---:|---:|---:|---:|---:|---:|
+| 8 | 0.976 / 0.99 | 0.999 / 1.85 | 1.000 / 2.60 | 1.000 / 3.77 | 1.000 / 5.35 |
+| 12 | 0.811 / 0.22 | 0.948 / 0.29 | 0.980 / 0.35 | 0.995 / 0.46 | 0.999 / 0.66 |
+| 16 | 0.512 / 0.11 | 0.727 / 0.16 | 0.828 / 0.19 | 0.908 / 0.23 | 0.954 / 0.26 |
+| 20 | 0.278 / 0.08 | 0.446 / 0.11 | 0.553 / 0.12 | 0.672 / 0.14 | 0.770 / 0.17 |
+
+**Result 3: multi-probe against extra tables at equal recall, clustered** (multi-probe / extra tables with 1 bucket):
+
+| bits | tables x buckets | extra tables | recall@10 | scanned | ms | memory, MB | build, s |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8 | 4 x 3 | 10 | 0.906 / 0.911 | 5,728 / 5,066 | 0.76 / 0.66 | 3.2 / 8.0 | 0.10 / 0.16 |
+| 8 | 4 x 9 | 15 | 0.969 / 0.971 | 14,633 / 7,206 | 1.98 / 0.90 | 3.2 / 12.1 | 0.10 / 0.20 |
+| 8 | 8 x 3 | 20 | 0.989 / 0.991 | 10,603 / 9,156 | 1.48 / 1.22 | 6.4 / 16.1 | 0.13 / 0.25 |
+| 12 | 4 x 3 | 10 | 0.637 / 0.655 | 867 / 811 | 0.19 / 0.18 | 3.2 / 8.1 | 0.09 / 0.23 |
+| 12 | 4 x 9 | 17 | 0.812 / 0.826 | 1,773 / 1,191 | 0.28 / 0.22 | 3.2 / 13.7 | 0.09 / 0.35 |
+| 12 | 8 x 3 | 21 | 0.877 / 0.879 | 1,496 / 1,362 | 0.26 / 0.24 | 6.4 / 16.9 | 0.13 / 0.30 |
+| 12 | 8 x 9 | 36 | 0.967 / 0.967 | 3,088 / 1,913 | 0.43 / 0.31 | 6.4 / 29.0 | 0.13 / 0.51 |
+| 12 | 16 x 3 | 41 | 0.980 / 0.979 | 2,357 / 2,083 | 0.35 / 0.32 | 12.9 / 33.1 | 0.23 / 0.61 |
+| 12 | 16 x 9 | 74 | 0.999 / 0.999 | 5,077 / 3,044 | 0.69 / 0.49 | 12.9 / 59.7 | 0.24 / 1.12 |
+| 16 | 4 x 3 | 11 | 0.382 / 0.402 | 286 / 288 | 0.10 / 0.10 | 3.2 / 8.9 | 0.09 / 0.19 |
+| 16 | 4 x 9 | 19 | 0.575 / 0.571 | 506 / 429 | 0.14 / 0.12 | 3.2 / 15.4 | 0.09 / 0.31 |
+| 16 | 8 x 3 | 21 | 0.605 / 0.603 | 483 / 459 | 0.14 / 0.13 | 6.5 / 17.0 | 0.14 / 0.32 |
+| 16 | 8 x 9 | 38 | 0.807 / 0.805 | 811 / 690 | 0.20 / 0.17 | 6.5 / 30.7 | 0.14 / 0.61 |
+| 16 | 16 x 3 | 41 | 0.828 / 0.831 | 747 / 723 | 0.19 / 0.18 | 12.9 / 33.1 | 0.25 / 0.64 |
+| 16 | 16 x 9 | 74 | 0.954 / 0.956 | 1,163 / 978 | 0.26 / 0.24 | 12.9 / 59.8 | 0.26 / 1.26 |
+
+Extra tables are a little faster in every row, and multi-probe needs 21 to 40% of their memory. Three more settings
+with 8 bits are left out: they find practically everything, so no number of tables is "equal".
+
+**Result 4: the fastest setting for a recall, clustered** (LSH: the best of the sweep, up to 32 tables):
+
+| recall@10 >= | index | setting | recall@10 | ms | faster than brute force | extra memory, MB | build, s |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 0.90 | LSH, 1 bucket | 32 tables, 12 bits | 0.954 | 0.29 | 9.7x | 25.8 | 0.48 |
+| | LSH, multi-probe | 16 tables, 16 bits, 5 buckets | 0.908 | 0.23 | 12.4x | 12.9 | 0.26 |
+| | IVF | nprobe 4 | 1.000 | 0.26 | 10.7x | 1.7 | 2.42 |
+| | HNSW | ef_search 50 | 0.957 | 0.09 | 32.6x | 15.3 | 9.23 |
+| 0.95 | LSH, 1 bucket | 32 tables, 12 bits | 0.954 | 0.29 | 9.7x | 25.8 | 0.48 |
+| | LSH, multi-probe | 32 tables, 16 bits, 3 buckets | 0.962 | 0.26 | 11.0x | 25.9 | 0.52 |
+| 0.99 | LSH, 1 bucket | 32 tables, 8 bits | 0.999 | 1.77 | 1.6x | 25.7 | 0.40 |
+| | LSH, multi-probe | 32 tables, 16 bits, 9 buckets | 0.997 | 0.34 | 8.2x | 25.9 | 0.52 |
+| | HNSW | ef_search 100 | 0.992 | 0.13 | 22.2x | 15.3 | 9.23 |
+
+IVF with nprobe 4 is also its fastest setting for 0.95 and 0.99, and HNSW with ef_search 50 for 0.95. IVF has no
+setting between 0.877 (nprobe 2) and 1.000 (nprobe 4). For a recall of 1.000 LSH needs 0.74 ms, 2.8 times as long as
+IVF. The smallest LSH index with a recall of 0.90 has 4 tables of 8 bits (3.2 MB) and takes 0.78 ms with 3 buckets.
+
+**Result 5: random data.** With 1 bucket per table the best recall is 0.423. With 9 buckets one setting reaches 0.968
+(32 tables, 8 bits), but it scans 67% of all vectors and takes 9.9 ms, 3.5 times as long as brute force. IVF stops at
+0.610 (nprobe 64) and HNSW at 0.818 (ef_search 400).
+
+**Result 6: queries of 1,000 that got fewer than 10 results** (1 bucket / 9 buckets per table). With 8 bits there were
+none.
+
+| data | b | L = 1 | L = 4 | L = 8 | L = 16 | L = 32 |
+|---|---:|---:|---:|---:|---:|---:|
+| clustered | 12 | 82 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| clustered | 16 | 491 / 46 | 16 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| clustered | 20 | 717 / 298 | 186 / 1 | 17 / 0 | 0 / 0 | 0 / 0 |
+| random | 12 | 17 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| random | 16 | 993 / 159 | 615 / 0 | 65 / 0 | 0 / 0 | 0 / 0 |
+| random | 20 | 1,000 / 999 | 1,000 / 881 | 1,000 / 333 | 999 / 4 | 943 / 0 |
+
+**Against the predictions.**
+
+1. *Right.* The largest difference from the table is 0.033 (clustered, 12 bits, 8 tables: 0.583 against 0.55).
+2. *Right for 1 bucket per table:* 0.05 ms plus 0.13 us per vector scanned fits all settings within about 20%. With
+   more buckets single settings are up to 41% off.
+3. *Right about HNSW, wrong about IVF.* The fastest LSH setting for 0.95 is 11 times faster than brute force and 3.0
+   times slower than HNSW. But IVF takes the same time (0.26 ms). It has the better recall in that time, 1.000 against
+   0.962.
+4. *Wrong.* One setting reaches 0.968. It is useless, though: slower than brute force.
+5. *Wrong, too low.* On clustered data 9 buckets are worth 3.5 to 5.1 times as many tables, on random data at least
+   6.6 times. The neighbours are at larger angles there, so they have several other bits anyway, and the query's own
+   bucket is not much better than the ones next to it.
+6. *Right, with a catch.* The fastest setting for 0.90 has 16 bits and 5 buckets. With 8 bits extra tables do scan
+   fewer vectors at equal recall. But the sweep stops at 32 tables: 74 tables with 1 bucket each reach
+   0.956 in 0.24 ms (Result 3), as fast as the best multi-probe setting for 0.95 (0.26 ms).
+7. *Right.* At most 0.57 s, against 2.42 s for IVF in this run.
+8. *Right.* 25.7 to 25.9 MB for 32 tables, 40% of the vectors.
+9. *Right.* 717 of 1,000.
+10. *Right* for every number of bits and tables. With 16 bits and 1 table each extra bucket adds 0.034 at first, then
+    0.024, 0.019 and 0.010 (the last two are averages over 2 and 4 buckets).
+11. *Right about the memory:* 21 to 24%. *Right about the time with 16 bits* (8 to 17% slower), *wrong with 12 bits*
+    (26 to 41% slower).
+12. *Right for 9 buckets* (2.2 times slower), *wrong for 3 buckets* (1.15 and 1.22 times).
+
+**What it shows.**
+
+- **The formula is good enough to choose settings with.** It needs only the angles between some queries and their true
+  neighbours, and no index. For IVF and HNSW we have no such formula and must build and measure.
+- **Multi-probe saves memory, not time.** At equal recall extra tables were always a little faster, because each table
+  shows the query's own bucket, the best one there is. But the price is high: 74 tables take 59.8 MB, nearly as much
+  as the vectors (64 MB), to be 7% faster than 16 tables with 9 buckets (12.9 MB).
+- **More bits go well with more buckets.** With 8 bits 9 buckets are the own one and every possible flip of one bit,
+  including those nobody doubts. With 16 bits they are the 8 most doubtful flips, and the buckets are small.
+- **LSH loses to HNSW, and to IVF on memory.** HNSW is about 3 times faster at the same recall. IVF takes about the
+  same time, with 1.7 MB instead of 12.9 to 25.9. LSH is the quickest to build: 0.26 to 0.52 s, against 2.42 and
+  9.23 s.
+- **The default was changed from 1 to 3 buckets per table** because of this experiment. 16 tables of 12 bits have a
+  recall of 0.811 in 0.22 ms with 1 bucket, and of 0.980 in 0.35 ms with 3, with the same memory. A small separate check (not part of the
+  script) shows why the default should not have 16 bits: with 1,000 clustered vectors, 16 tables and 9 buckets, 58 of
+  300 queries got fewer than 10 results. With 12 bits it was 52 with 1 bucket and none with 3. On 1,000 random
+  vectors, though, 31 of 300 still got fewer with 3 buckets.
+
+**Limits.** One seed, two synthetic datasets, one size and one metric. The clusters are well separated, and all true
+neighbours are at similar angles (26 to 41 degrees), so averaging the formula over them changes little here (less than
+0.01). On real text it may matter more. Timings of the same setting in Result 2 and Result 3 differ by up to 9%, so
+smaller differences in time mean little in a single row; that extra tables are faster in all 15 rows means more.

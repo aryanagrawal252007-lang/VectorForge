@@ -18,6 +18,7 @@ from vectorforge.engine import INDEXES, VectorForge
 from vectorforge.indexes.flat import FlatIndex
 from vectorforge.indexes.hnsw import HNSWIndex
 from vectorforge.indexes.ivf import IVFIndex
+from vectorforge.indexes.lsh import LSHIndex
 from vectorforge.metrics import normalize
 from vectorforge.persistence import HEADER, IndexFileError
 
@@ -35,6 +36,7 @@ else:
 KINDS = {
     "flat": (lambda metric: FlatIndex(DIM, metric), FlatIndex.load),
     "ivf": (lambda metric: IVFIndex(DIM, metric, nlist=9, nprobe=3, seed=5), IVFIndex.load),
+    "lsh": (lambda metric: LSHIndex(DIM, metric, 4, 6, n_probes=2, seed=5), LSHIndex.load),
 }
 for _c in COMPILED:
     KINDS[f"hnsw, {'compiled' if _c else 'python'}"] = (
@@ -155,11 +157,13 @@ def test_cosine_vectors_are_not_normalised_again(tmp_path, mmap):
 
 
 def test_settings_changed_after_building_are_saved(tmp_path):
-    ivf, hnsw = built("ivf"), built("hnsw, python")
-    ivf.nprobe, hnsw.ef_search = 7, 33
+    ivf, hnsw, lsh = built("ivf"), built("hnsw, python"), built("lsh")
+    ivf.nprobe, hnsw.ef_search, lsh.n_probes = 7, 33, 5
     ivf.save(tmp_path / "ivf")
     hnsw.save(tmp_path / "hnsw")
+    lsh.save(tmp_path / "lsh")
     assert IVFIndex.load(tmp_path / "ivf").nprobe == 7
+    assert LSHIndex.load(tmp_path / "lsh").n_probes == 5
     loaded = HNSWIndex.load(tmp_path / "hnsw")
     assert (loaded.ef_search, loaded.m, loaded.ef_construction) == (33, 4, 20)
 
@@ -177,7 +181,11 @@ def test_an_empty_index_can_be_saved_and_used_after_loading(tmp_path, kind, mmap
     else:
         for i in range(N):  # one at a time: growing from a capacity of 0
             loaded.add(IDS[i : i + 1], X[i : i + 1])
-    assert_same_results(loaded, built(kind))
+    want = built(kind)
+    if kind == "lsh":  # in l2 a build takes the mean as the origin, an add does not
+        want = KINDS[kind][0]("l2")
+        want.add(IDS, X)
+    assert_same_results(loaded, want)
 
 
 def test_the_header_is_readable_and_takes_numpy_integers(tmp_path):
@@ -593,7 +601,9 @@ def test_a_program_that_dies_at_any_moment_loses_no_index(tmp_path, before):
         save = "old" if ids == {(1, 2)} else "new"  # and the metadata from the same save
         assert all(engine.metadata(i) == {"save": save} for engine in loaded for i in min(ids))
         assert all(len(engine.search([0, 0], 9, where={"save": save})) == len(engine) for engine in loaded)
-        recovered = [str(w.message) for w in caught]
+        # Not ResourceWarning: Python may free the SQLite connections of earlier tests just now.
+        ours = [w for w in caught if not issubclass(w.category, ResourceWarning)]
+        recovered = [str(w.message) for w in ours]
         assert all(".idx.vectorforge-old" in message for message in recovered)  # says where
         found.append((save, bool(recovered)))
 
