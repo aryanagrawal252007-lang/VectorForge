@@ -81,8 +81,8 @@ def test_registry_holds_index_classes():
 
 
 def test_unknown_index_name_lists_the_choices():
-    with pytest.raises(ValueError, match="unknown index 'hnsw'.*flat"):
-        VectorForge.create(4, index="hnsw")
+    with pytest.raises(ValueError, match="unknown index 'nope'.*flat, hnsw, ivf"):
+        VectorForge.create(4, index="nope")
 
 
 def test_unknown_metric_is_rejected():

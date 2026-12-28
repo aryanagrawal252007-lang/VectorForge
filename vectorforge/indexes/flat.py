@@ -8,6 +8,7 @@ from numpy.typing import ArrayLike
 
 from vectorforge.indexes.base import Index, pad_results
 from vectorforge.metrics import dot_product, normalize, squared_euclidean
+from vectorforge.persistence import load_folder, rebuilding, save_folder
 from vectorforge.store import VectorStore
 from vectorforge.topk import topk
 
@@ -64,12 +65,21 @@ class FlatIndex(Index):
     def delete(self, ids: ArrayLike) -> None:
         raise NotImplementedError("deleting vectors comes in step 21 (tombstones + compact)")
 
+    # --- saving and loading (see Index.save and Index.load) ------------------------------
+
     def save(self, path: str | Path) -> None:
-        raise NotImplementedError("saving indexes comes in step 20 (header.json + .npy)")
+        header = {"type": "flat", **self._store.saved_header(), "params": {}}
+        save_folder(path, header, self._store.saved_arrays())
 
     @classmethod
-    def load(cls, path: str | Path) -> Self:
-        raise NotImplementedError("loading indexes comes in step 20 (header.json + .npy)")
+    def load(cls, path: str | Path, *, mmap: bool = False) -> Self:
+        """O(N) with mmap (the ids), O(ND) without. Every search reads all the vectors, so mmap
+        only moves the reading from here to the first search."""
+        header, arrays = load_folder(path, "flat", mmap=mmap)
+        with rebuilding(path):
+            index = cls(header["dim"], header["metric"], **header["params"])
+            index._store = VectorStore.from_saved(header, arrays)
+        return index
 
     # --- searching ---------------------------------------------------------------------
 

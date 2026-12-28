@@ -1,11 +1,14 @@
 """In-memory storage for one collection: a growable float32 matrix plus id <-> row maps."""
 
 import sys
+from collections.abc import Mapping
+from typing import Any, Self
 
 import numpy as np
 from numpy.typing import ArrayLike
 
 from vectorforge.metrics import METRICS, normalize, squared_norms
+from vectorforge.persistence import check_array
 
 
 def _resized(old: np.ndarray, capacity: int, size: int) -> np.ndarray:
@@ -180,6 +183,47 @@ class VectorStore:
         self._data = _resized(self._data, new_capacity, self._size)
         self._sq_norms = _resized(self._sq_norms, new_capacity, self._size)
         self._row_to_id = _resized(self._row_to_id, new_capacity, self._size)
+
+    # --- saving and loading ------------------------------------------------------------
+
+    def saved_header(self) -> dict[str, Any]:
+        """What a saved index's header says about its store."""
+        return {"dim": self._dim, "metric": self._metric, "count": self._size}
+
+    def saved_arrays(self) -> dict[str, np.ndarray]:
+        """The arrays to save, by file name: only the rows in use, as views.
+
+        The norms could be computed again, but that means reading every vector, which is what
+        a memory-mapped load avoids. The id -> row dict is made again from the ids.
+        """
+        return {"vectors": self.vectors, "sq_norms": self.sq_norms, "ids": self.row_to_id}
+
+    @classmethod
+    def from_saved(cls, header: Mapping[str, Any], arrays: Mapping[str, np.ndarray]) -> Self:
+        """The store that saved_header and saved_arrays described, on top of the given arrays.
+
+        The vectors are used exactly as saved. For cosine they were normalised when they were
+        inserted; doing it again would change last digits, and with them the results. They are
+        not even looked at (no NaN check), because that would read a mapped file in full.
+        Checked: types, shapes, and that the ids are unique and not negative. Raises ValueError
+        or KeyError. O(N), for the dict; no array is copied.
+
+        There is no spare room (capacity = N), so the first add moves everything to new arrays
+        in memory, twice as big: all the vectors of a memory-mapped file too.
+        """
+        store = cls(header["dim"], header["metric"], initial_capacity=1)
+        n = header["count"]
+        store._data = check_array(arrays, "vectors", np.float32, (n, store.dim))
+        store._sq_norms = check_array(arrays, "sq_norms", np.float32, (n,))
+        store._row_to_id = check_array(arrays, "ids", np.int64, (n,))
+        ids = store._row_to_id.tolist()
+        store._id_to_row = {vector_id: row for row, vector_id in enumerate(ids)}
+        if len(store._id_to_row) != len(ids):
+            raise ValueError("ids.npy holds the same id more than once")
+        if ids and min(ids) < 0:
+            raise ValueError("ids.npy holds a negative id")
+        store._size = len(ids)
+        return store
 
     # --- looking up ------------------------------------------------------------------
 

@@ -858,3 +858,121 @@ agree with those of the first run within 10%.
 
 **Limits.** One seed, one build per setting, synthetic data with clean clusters, one laptop. The two
 versions were compared list by list on clustered data with M = 16 only.
+
+## E9. Saving and loading: files read into memory or mapped (step 20)
+
+**Question.** How long do saving and loading take, and how big are the files, compared with building
+the index again? What do the first queries cost after each kind of load, when the files are not in
+memory yet (cold) and when they are (warm)? What does the first `add` after a load cost?
+
+**Predictions for 100K** (written before this run):
+
+1. Loading HNSW into memory is at least 50 times faster than building it again.
+2. The files are smaller than the index in memory, because the id lookup table is made again instead
+   of being saved: about 52 MB for brute force and 67 MB for HNSW.
+3. For brute force, mapping the files gains nothing once the first query has run.
+4. For HNSW with cold files, mapping loses from the first query on. *Corrected:* it first said that
+   mapping wins for the first few queries, which contradicted the test it was based on: 3 ms to load
+   + 85 ms for the first query is 88 ms, against 75 ms for reading everything into memory.
+
+Only prediction 3 is blind. 1, 2 and 4 were informed by that test, one run on a 100K HNSW index
+before the code was written.
+
+**Setup.** Clustered data, D = 128, seed 0, k = 10, one thread, default settings of each index (IVF:
+sqrt(N) cells, nprobe 8; HNSW: M = 16, ef_construction = 100, ef_search = 50, compiled). Each index is
+built once and saved 7 times over the same folder. Then it is loaded 7 times in each of four ways,
+taking turns: cold or warm files, read into memory or mapped. Each load is followed by 100 different
+queries, one at a time. Medians. Every answer was compared with the original index's: all identical.
+
+- *Cold:* the system was told to forget the files, so they come from the disk (an NVMe SSD, ext4).
+- *Warm:* the files are in the system's page cache, its copy of recently used files in memory.
+- Both were checked by counting the bytes read from the disk: 52-66 MB per cold load at 100K, 0 per warm
+  one.
+
+**Command.** `python benchmarks/bench_persistence.py` (42 s) → `benchmarks/results/persistence.csv`,
+`persistence_curves.csv`, `persistence_new_process.csv`, `benchmarks/plots/persistence.png`.
+
+**Result 1: saving, loading and building again** (ms):
+
+| index | N | build | save | of it, waiting for the disk | files, MB | in memory, MB | load into memory, cold | warm | load mapped, cold | warm |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| brute force | 1,000 | 0.4 | 6.5 | 5.2 | 0.52 | 0.64 | 2.2 | 0.4 | 0.9 | 0.4 |
+| brute force | 10,000 | 4.2 | 10.2 | 7.1 | 5.24 | 6.17 | 5.2 | 1.2 | 2.5 | 0.9 |
+| brute force | 100,000 | 39.5 | 49.1 | 26.5 | 52.40 | 64.04 | 40.6 | 14.8 | 9.8 | 5.2 |
+| IVF | 1,000 | 5.9 | 11.7 | 9.5 | 0.55 | 0.67 | 2.6 | 0.6 | 1.3 | 0.7 |
+| IVF | 10,000 | 89.2 | 16.8 | 11.4 | 5.37 | 6.39 | 5.7 | 1.9 | 3.4 | 1.6 |
+| IVF | 100,000 | 3,859 | 62.1 | 34.5 | 53.36 | 65.81 | 46.7 | 22.5 | 13.6 | 10.8 |
+| HNSW | 1,000 | 37.0 | 15.3 | 11.6 | 0.67 | 0.79 | 2.5 | 0.8 | 1.5 | 0.9 |
+| HNSW | 10,000 | 473 | 20.8 | 16.0 | 6.65 | 7.75 | 7.0 | 2.5 | 3.5 | 2.0 |
+| HNSW | 100,000 | 9,033 | 73.0 | 42.7 | 66.45 | 79.30 | 61.5 | 29.3 | 27.5 | 14.2 |
+
+At 100K, loading HNSW from the disk is 147x faster than building it, and IVF 83x. Brute force gains
+nothing: building it only copies vectors that are already in memory. More than half of a save is waiting
+for the disk to confirm the data, which is the price of surviving a power cut.
+
+**Result 2: the first queries, 100K, cold files** (ms):
+
+| index | loaded | load | query 1 | query 2 | queries 91-100 | load + 1 query | load + 100 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| brute force | into memory | 40.6 | 3.12 | 2.88 | 2.77 | 44.1 | 320.8 |
+| brute force | mapped | 9.8 | 29.53 | 3.51 | 2.75 | **39.3** | **314.7** |
+| IVF | into memory | 46.7 | 0.56 | 0.46 | 0.36 | **47.3** | **83.5** |
+| IVF | mapped | 13.6 | 44.98 | 3.02 | 0.35 | 59.0 | 102.1 |
+| HNSW | into memory | 61.5 | 0.17 | 0.11 | 0.075 | **61.7** | **69.6** |
+| HNSW | mapped | 27.5 | 52.10 | 13.91 | 0.093 | 79.7 | 121.3 |
+
+**Result 3: the same with warm files** (ms):
+
+| index | loaded | load | query 1 | query 2 | queries 91-100 | load + 1 query | load + 100 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| brute force | into memory | 14.8 | 3.12 | 2.87 | 2.78 | 17.9 | 296.9 |
+| brute force | mapped | 5.2 | 3.67 | 2.82 | 2.72 | **9.0** | **279.4** |
+| IVF | into memory | 22.5 | 0.57 | 0.44 | 0.35 | 23.1 | 60.0 |
+| IVF | mapped | 10.8 | 2.42 | 0.58 | 0.34 | **13.2** | **50.6** |
+| HNSW | into memory | 29.3 | 0.18 | 0.11 | 0.077 | 29.5 | 37.2 |
+| HNSW | mapped | 14.2 | 1.54 | 0.59 | 0.079 | **15.7** | **24.4** |
+
+![Time since the load began, after each query](benchmarks/plots/persistence.png)
+
+**Result 4: a program that has just started, and the first `add`** (100K, warm files, medians of three new
+processes; memory is the program's own, which does not include mapped files):
+
+| index | loaded | start Numba, ms | load | query 1 | own memory after it, MB | first add, ms | own memory it added, MB | second add, ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| brute force | into memory | - | 19.6 | 3.3 | 66.2 | 7.4 | 1.2 | 0.04 |
+| brute force | mapped | - | 10.0 | 3.8 | 13.8 | 7.5 | 52.3 | 0.04 |
+| IVF | into memory | - | 27.1 | 0.7 | 66.8 | 12.7 | 2.1 | 4.93 |
+| IVF | mapped | - | 15.5 | 2.5 | 13.4 | 14.9 | 54.9 | 5.26 |
+| HNSW | into memory | 74 | 33.5 | 82.8 | 98.1 | 12.1 | 28.4 | 0.27 |
+| HNSW | mapped | 79 | 19.6 | 81.8 | 34.9 | 15.1 | 81.3 | 0.26 |
+
+**Against the predictions.**
+
+1. *Right.* HNSW: 147x with cold files, 308x with warm ones.
+2. *Right.* 52.4 MB for brute force and 66.5 MB for HNSW, against 64.0 and 79.3 MB in memory. Almost all
+   of the difference is the id lookup table.
+3. *Wrong.* Mapped brute force stays ahead after the first query: by 4-6 ms with cold files and 9-17 ms
+   with warm ones, of about 300 ms for 100 queries. Reading into memory copies all the vectors from the
+   page cache to the program's own memory; mapping uses the page cache itself and never makes that copy.
+4. *Right, as corrected.* Mapped HNSW is 18 ms behind after one query and 52 ms behind after 100.
+
+**What it shows.**
+
+- **Mapping moves the reading, it does not remove it.** Brute force reads its file from start to end,
+  which the disk does as fast during a query as during a load. HNSW and IVF jump around in the file, and
+  each jump to a page that is not in memory waits for the disk. After 100 queries the whole vector file
+  had been read anyway, because the system also reads the neighbourhood of each page.
+- **Cold files: read HNSW and IVF into memory. Warm files: mapping is faster for all three,** by 9-17 ms
+  over 100 queries.
+- **A mapped HNSW load still takes 27.5 ms from a cold disk,** not the 3 ms of the test before the code was
+  written, because it now reads and checks the whole graph (15 MB with the ids and norms).
+- **For a program that runs one HNSW query, Numba costs more than the index:** about 160 ms to import it and
+  fetch the compiled code, against 20-34 ms for the load. A server pays that once.
+- **The first add ends the memory saving.** It brought 52 MB of vectors into the memory of a mapped brute
+  force index, and only 1 MB into that of a loaded one. For HNSW, the graph's arrays double as well (28 MB
+  in both cases).
+
+**Limits.** One disk, one seed, synthetic data. "Cold" means not in the system's memory; the SSD's own cache
+cannot be cleared. The main reason to map files, an index larger than memory, was not measured: the
+largest here is 66 MB. The later queries of a mapped brute force index were about 2% faster with warm
+files; why was not investigated.

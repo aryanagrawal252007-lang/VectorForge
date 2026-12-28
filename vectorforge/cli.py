@@ -66,7 +66,8 @@ def search(
     """Find the k vectors in DATA nearest to --query (exact brute-force search).
 
     Ids are the row numbers 0..N-1 unless --ids is given.
-    The index is rebuilt from DATA on every call until saving indexes exists (step 20).
+    The index is rebuilt from DATA on every call. Searching a saved index comes with the full
+    CLI (step 28).
     """
     vectors = _load_npy(data)
     if vectors.ndim != 2:

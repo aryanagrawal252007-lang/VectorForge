@@ -132,14 +132,10 @@ def test_wrong_shapes_raise():
         index.search_batch([1, 1], 3)
 
 
-def test_steps_20_and_21_are_not_built_yet():
+def test_step_21_is_not_built_yet():
     index = paper_index("l2")
     with pytest.raises(NotImplementedError, match="step 21"):
         index.delete([10])
-    with pytest.raises(NotImplementedError, match="step 20"):
-        index.save("somewhere")
-    with pytest.raises(NotImplementedError, match="step 20"):
-        FlatIndex.load("somewhere")
 
 
 # --- the interface --------------------------------------------------------------------------

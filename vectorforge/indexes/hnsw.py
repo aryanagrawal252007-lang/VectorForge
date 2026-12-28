@@ -28,6 +28,7 @@ from vectorforge.indexes.hnsw_graph import (
     level_multiplier,
 )
 from vectorforge.metrics import normalize
+from vectorforge.persistence import load_folder, rebuilding, save_folder
 from vectorforge.store import VectorStore
 
 SELECTIONS = ("heuristic", "simple")
@@ -185,6 +186,8 @@ def _load_compiled(compiled: bool | None) -> ModuleType | None:
     Imported here and not at the top of the file: Numba is optional, and importing it takes
     long enough to notice in commands that never touch an HNSW index.
     """
+    if compiled is not None and not isinstance(compiled, bool):
+        raise ValueError(f"compiled must be True, False or None, got {compiled!r}")
     if compiled is False:
         return None
     try:
@@ -257,8 +260,6 @@ class HNSWIndex(Index):
         _check_int("ef_search", ef_search, 1)
         if selection not in SELECTIONS:
             raise ValueError(f"selection must be one of {SELECTIONS}, got {selection!r}")
-        if compiled is not None and not isinstance(compiled, bool):
-            raise ValueError(f"compiled must be True, False or None, got {compiled!r}")
         self._store = VectorStore(dim, metric)  # also validates dim and metric
         self._m = int(m)
         self._m_l = level_multiplier(m)
@@ -415,12 +416,40 @@ class HNSWIndex(Index):
     def delete(self, ids: ArrayLike) -> None:
         raise NotImplementedError("deleting vectors comes in step 21 (tombstones + repair)")
 
+    # --- saving and loading (see Index.save and Index.load) ------------------------------
+
     def save(self, path: str | Path) -> None:
-        raise NotImplementedError("saving indexes comes in step 20 (header.json + .npy)")
+        """`compiled` is not saved: it depends on the machine, not on the index.
+
+        The random generator's state is, so that adding to the loaded index draws the levels
+        that the saved one would have drawn next, and builds the same graph.
+        """
+        params = {
+            "m": self._m,
+            "ef_construction": self._ef_construction,
+            "ef_search": self._ef_search,
+            "selection": self._selection,
+            "seed": self._seed,
+        }
+        state = {"entry_point": self._graph.entry_point, "rng": self._rng.bit_generator.state}
+        header = {"type": "hnsw", **self._store.saved_header(), "params": params, "state": state}
+        save_folder(path, header, self._store.saved_arrays() | self._graph.saved_arrays())
 
     @classmethod
-    def load(cls, path: str | Path) -> Self:
-        raise NotImplementedError("loading indexes comes in step 20 (header.json + .npy)")
+    def load(cls, path: str | Path, *, mmap: bool = False, compiled: bool | None = None) -> Self:
+        """O(N x M) with mmap: ids and the graph, whose links are all checked before compiled
+        code follows them. Plus O(ND) without mmap. `compiled` is as in the constructor."""
+        _load_compiled(compiled)  # a bad value or a missing Numba is not the files' fault
+        header, arrays = load_folder(path, "hnsw", mmap=mmap)
+        with rebuilding(path):
+            index = cls(header["dim"], header["metric"], **header["params"], compiled=compiled)
+            index._store = VectorStore.from_saved(header, arrays)
+            state = header["state"]
+            index._graph = LayeredGraph.from_saved(
+                index._m, len(index), state["entry_point"], arrays
+            )
+            index._rng.bit_generator.state = state["rng"]
+        return index
 
     # --- searching ---------------------------------------------------------------------
 

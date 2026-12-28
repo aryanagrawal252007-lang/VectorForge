@@ -311,7 +311,3 @@ def test_is_an_index_and_later_features_say_when():
     assert (index.dim, index.metric) == (2, "l2")
     with pytest.raises(NotImplementedError, match="step 21"):
         index.delete([1])
-    with pytest.raises(NotImplementedError, match="step 20"):
-        index.save("x")
-    with pytest.raises(NotImplementedError, match="step 20"):
-        IVFIndex.load("x")

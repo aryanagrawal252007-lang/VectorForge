@@ -605,14 +605,10 @@ def test_bad_search_arguments_are_refused():
         index.ef_search = 0
 
 
-def test_delete_save_and_load_come_later(tmp_path):
+def test_delete_comes_later():
     index = HNSWIndex(4)
     with pytest.raises(NotImplementedError):
         index.delete([0])
-    with pytest.raises(NotImplementedError):
-        index.save(tmp_path)
-    with pytest.raises(NotImplementedError):
-        HNSWIndex.load(tmp_path)
 
 
 # --- the pieces of an insertion, tested directly -------------------------------------------

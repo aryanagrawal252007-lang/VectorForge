@@ -203,8 +203,8 @@ ascending; (N,) -> (k',), (Q, N) -> (Q, k'), k' = min(k, N).
 - **One abstract interface.** Benchmarks, tests and the engine only use `Index`, so swapping
   FlatIndex for an approximate index is one line. An abstract base class (ABC) makes Python refuse
   to create an index that forgot a method. `delete` (step 21) and `save`/`load` (step 20) are
-  declared now so the interface does not change later; FlatIndex raises `NotImplementedError`
-  naming the step. *Not chosen:* duck typing with no base class (nothing catches a missing method).
+  declared now so the interface does not change later; until then they raise
+  `NotImplementedError` naming the step. *Not chosen:* duck typing with no base class (nothing catches a missing method).
 - **Brute force = steps 5-8 in a row**: distances to all N vectors (one BLAS call), `topk`, then
   `row_to_id`. Exact, so recall is 1.0: the ground truth for every approximate index.
   O(ND) per query, which is exactly the cost approximate indexes try to avoid.
@@ -741,3 +741,102 @@ real embeddings.
   - hnswlib or another library: forbidden, and the point is to write it ourselves;
   - Numba's `parallel=True`: threads are step 23, and mixing them in here would hide what compiling
     alone brings.
+
+## Saving and loading (step 20)
+
+`index.save(folder)` and `Index.load(folder, mmap=False)` for all three indexes, `VectorForge.save` and
+`VectorForge.load` for any type. `vectorforge/persistence.py` holds the folder format; measured in E9
+(`benchmarks/bench_persistence.py`).
+
+**The format.** One folder per index: `header.json` (format name, version, index type, dim, metric,
+count, build and search settings, names of the arrays) and one `.npy` file per array, which is a short
+header followed by the array's bytes as they are in memory.
+
+- **No pickle.** Unpickling a file can run any code hidden in it. Arrays are written and read with
+  `allow_pickle=False`; a test puts a harmful pickle in the folder and checks that it is refused and
+  never runs.
+- **A version number**, checked before anything else. Another version is refused with a clear message, and
+  not overwritten either: a folder from a newer VectorForge survives a save by an older one.
+- **Saved exactly, so results are identical.** Vectors are not normalised again for cosine: that would
+  change last digits. The squared norms are saved although they could be computed, because computing them
+  reads every vector, which mapping is meant to avoid.
+- **Not saved, because the rest gives it back:** the id -> row dict, IVF's sorted lists (from each row's
+  cell), HNSW's positions of the upper lists (from the levels).
+- **HNSW's random generator is saved too.** Otherwise "load, then add" would draw other levels than "add
+  without saving", and build another graph. A test compares the two byte for byte. `compiled` is not
+  saved: it belongs to the machine, and `HNSWIndex.load(..., compiled=...)` can choose it.
+
+**Replacing a saved index takes two renames**, because a folder cannot be renamed onto one with files in
+it. For an index at `idx`:
+
+| step | a crash after it leaves | loading then gives |
+|---|---|---|
+| 1. write `.idx.vectorforge-new`, header last, and wait until the disk confirms it (fsync) | `idx` untouched | the old index |
+| 2. rename `idx` to `.idx.vectorforge-old` | no `idx` | the old index from there, with a warning that says where it is |
+| 3. rename `.idx.vectorforge-new` to `idx` | both copies | the new index |
+| 4. delete `.idx.vectorforge-old`, header first | the new index and leftovers | the new index |
+
+- After a crash between 2 and 3 the old index is used, although the new one is complete: that `save` never
+  returned, so nobody was told that it had worked. Loading never changes the disk; the next save renames
+  the old copy back before it starts, and clears leftovers.
+- If a step fails without a crash (a full disk, Ctrl-C), save undoes what it did and raises.
+- The test does not choose the crash points by hand. It kills the program before the 1st, 2nd, 3rd, ...
+  file operation of a save until one save survives, also starting from an already interrupted save. At
+  every point one whole index loads, old or new, and the next save works.
+- **A save only replaces an index.** It refuses a file, a folder without our header, and an index folder with
+  any extra file in it, because replacing would delete those. It never deletes a whole tree.
+- Costs: twice the disk space during a save, and the wait for the disk.
+
+**Memory-mapping** (`mmap=True`). The arrays look the same, but the system reads each page (4 KB) from the
+disk when it is first touched. It moves the reading from the load to the first searches; it does not
+remove it. Measured at 100K, in ms (E9; building HNSW again takes 9,033 ms, IVF 3,859 ms):
+
+| | files not in memory (cold): load + 1 query | load + 100 | files still in memory (warm): load + 1 query | load + 100 |
+|---|---:|---:|---:|---:|
+| brute force, into memory | 44 | 321 | 18 | 297 |
+| brute force, mapped | 39 | 315 | 9 | 279 |
+| IVF, into memory | 47 | 84 | 23 | 60 |
+| IVF, mapped | 59 | 102 | 13 | 51 |
+| HNSW, into memory | 62 | 70 | 30 | 37 |
+| HNSW, mapped | 80 | 121 | 16 | 24 |
+
+- **The default is reading into memory.** From a cold disk, HNSW and IVF jump from page to page and wait each
+  time, so mapping loses from the first query on.
+- Map an index whose files are still in memory (it saves one copy of the vectors), that several programs
+  should share, or that is larger than memory. The last is what mapping is known for, but we did not
+  measure it.
+- **Copy-on-write mode:** the arrays can be changed, but the changes stay in this program's memory and never
+  reach the file. Read-only arrays would be another type for Numba, whose compiled insertion would not
+  accept them.
+- **The first `add` copies all the vectors into memory.** A saved index has no spare room, so the store is
+  full after every load, and growing it means new arrays, twice as big. A mapped index then needs as much
+  memory as any other. Without mmap the first add costs a copy too, but no lasting extra memory for the
+  vectors. An index that is meant to stay mapped should only be searched.
+- HNSW's graph (~141 B per vector) is read during the load even when mapped, for the checks below.
+
+**Checked at load, because compiled code does not check.** Numba follows a link without looking whether that
+node exists, so one damaged number could crash the program or give wrong results in silence. A load checks
+the type and shape of every array, that ids are unique and not negative, IVF's cells, and in the graph:
+levels, list lengths, links, that an upper link leads to a node living on that layer, and the entry
+point. Everything wrong ends in one error type, `IndexFileError`, that says what and where. Beyond the
+tests, random bytes were changed in saved HNSW folders and the result loaded and searched, about 130,000
+times: no crash. It did show that NumPy can raise nearly any exception for a damaged `.npy` header, which
+is now caught.
+
+**What this does not protect against:**
+
+- Damage that still looks valid: a changed vector, or a link to another existing node, gives slightly
+  wrong results without an error. Only checksums would find it, and checking them reads every byte.
+- Two programs saving to one path at once, or one loading while another saves.
+- Tested on Linux only.
+
+- *Not chosen:*
+  - `pickle`: see above; it also breaks when a class changes;
+  - one `.npz` file: NumPy cannot map arrays inside it;
+  - HDF5 or SQLite blobs: a dependency, or a copy per read, for what `.npy` files already do;
+  - overwriting the files in place: a crash leaves half an index, and programs that map them would see the
+    change or crash;
+  - Linux's exchange of two folders in one step (`renameat2`): no moment without `idx`, but only on Linux
+    and not available from Python directly;
+  - data in numbered sub-folders and a small file naming the current one: a single rename, but an index
+    would no longer be a plain folder that can be read and copied by hand.

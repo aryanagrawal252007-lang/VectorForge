@@ -4,6 +4,7 @@ The CLI, the REST API and the RAG app talk only to `VectorForge`, never to an in
 so switching from brute force to an approximate index is one string: `index="hnsw"`.
 """
 
+from pathlib import Path
 from typing import NamedTuple, Self
 
 import numpy as np
@@ -11,9 +12,13 @@ from numpy.typing import ArrayLike
 
 from vectorforge.indexes.base import MISSING_ID, Index
 from vectorforge.indexes.flat import FlatIndex
+from vectorforge.indexes.hnsw import HNSWIndex
+from vectorforge.indexes.ivf import IVFIndex
+from vectorforge.persistence import IndexFileError, read_header
 
-# Index types by name. Each later index (IVF, HNSW, LSH, PQ) adds one line here.
-INDEXES: dict[str, type[Index]] = {"flat": FlatIndex}
+# Index types by name, the same names as in a saved index's header. Each later index (LSH, PQ)
+# adds one line here.
+INDEXES: dict[str, type[Index]] = {"flat": FlatIndex, "ivf": IVFIndex, "hnsw": HNSWIndex}
 
 
 class Hit(NamedTuple):
@@ -44,6 +49,21 @@ class VectorForge:
             choices = ", ".join(sorted(INDEXES))
             raise ValueError(f"unknown index {index!r}; choose one of: {choices}")
         return cls(INDEXES[index](dim, metric))
+
+    @classmethod
+    def load(cls, path: str | Path, *, mmap: bool = False) -> Self:
+        """The collection saved at `path`, whatever its index type: the header says which.
+
+        Index.load explains `mmap`, and what adding to a loaded index costs.
+        """
+        name = read_header(path).get("type")
+        if not isinstance(name, str) or name not in INDEXES:
+            raise IndexFileError(f"{path} holds an index of unknown type {name!r}")
+        return cls(INDEXES[name].load(path, mmap=mmap))
+
+    def save(self, path: str | Path) -> None:
+        """Write the collection to the folder `path`, replacing the one saved there before."""
+        self._index.save(path)
 
     @property
     def index(self) -> Index:

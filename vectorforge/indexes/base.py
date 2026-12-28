@@ -78,12 +78,30 @@ class Index(ABC):
 
     @abstractmethod
     def save(self, path: str | Path) -> None:
-        """Write the index to a folder of .npy files + header.json (step 20; no pickle)."""
+        """Write the index to the folder `path`: header.json and one .npy file per array.
+
+        An index saved there before is replaced only once the new one is complete. A folder
+        that holds anything else is refused (vectorforge.persistence).
+        """
 
     @classmethod
     @abstractmethod
-    def load(cls, path: str | Path) -> Self:
-        """Read an index written by `save` (step 20)."""
+    def load(cls, path: str | Path, *, mmap: bool = False) -> Self:
+        """The index that `save` wrote to `path`: it gives the same results as the saved one.
+
+        Raises IndexFileError, with the reason, if the folder is missing, damaged, of another
+        format version or of another index type.
+
+        mmap=False reads every file into memory. mmap=True maps them: the arrays look the same,
+        but the system reads a page (4 KB) from the disk when something first touches it. So
+        loading hardly depends on the size of the vectors, and the first searches pay for the
+        reading instead. Use it for an index larger than memory, or to share one copy in memory
+        between programs. `nbytes` counts mapped arrays in full, whether read yet or not.
+
+        Adding to a loaded index, mapped or not: a saved index has no spare room, so the first
+        `add` copies all the vectors into new arrays in memory, twice as big. After it, a mapped
+        index needs as much memory as any other. The files never change until the next `save`.
+        """
 
     @abstractmethod
     def __len__(self) -> int:

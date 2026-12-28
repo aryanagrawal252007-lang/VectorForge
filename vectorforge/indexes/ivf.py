@@ -12,6 +12,7 @@ from vectorforge.indexes.base import MISSING_ID, Index
 from vectorforge.indexes.flat import store_distances
 from vectorforge.indexes.kmeans import kmeans
 from vectorforge.metrics import normalize, squared_norms
+from vectorforge.persistence import check_array, load_folder, rebuilding, save_folder
 from vectorforge.store import VectorStore
 from vectorforge.topk import topk
 
@@ -196,12 +197,44 @@ class IVFIndex(Index):
     def delete(self, ids: ArrayLike) -> None:
         raise NotImplementedError("deleting vectors comes in step 21 (tombstones + compact)")
 
+    # --- saving and loading (see Index.save and Index.load) ------------------------------
+
     def save(self, path: str | Path) -> None:
-        raise NotImplementedError("saving indexes comes in step 20 (header.json + .npy)")
+        """The lists are not saved: _set_lists makes them again from the labels."""
+        params = {
+            "nlist": self._requested_nlist,
+            "nprobe": self._nprobe,
+            "train_size": self._train_size,
+            "seed": self._seed,
+        }
+        arrays = self._store.saved_arrays()
+        if self.is_trained:
+            arrays |= {
+                "centroids": self._centroids,
+                "centroid_sq_norms": self._c_sq_norms,
+                "labels": self._labels,
+            }
+        header = {"type": "ivf", **self._store.saved_header(), "params": params}
+        save_folder(path, header, arrays)
 
     @classmethod
-    def load(cls, path: str | Path) -> Self:
-        raise NotImplementedError("loading indexes comes in step 20 (header.json + .npy)")
+    def load(cls, path: str | Path, *, mmap: bool = False) -> Self:
+        """O(N log N) with mmap (ids, and sorting the rows by cell), plus O(ND) without."""
+        header, arrays = load_folder(path, "ivf", mmap=mmap)
+        with rebuilding(path):
+            index = cls(header["dim"], header["metric"], **header["params"])
+            index._store = VectorStore.from_saved(header, arrays)
+            n = len(index)
+            if n or "centroids" in arrays:  # otherwise it was saved before it was trained
+                nlist = len(arrays["centroids"])
+                centroids = check_array(arrays, "centroids", np.float32, (nlist, index.dim))
+                norms = check_array(arrays, "centroid_sq_norms", np.float32, (nlist,))
+                labels = check_array(arrays, "labels", np.int64, (n,))
+                if nlist < 1 or (n and not 0 <= labels.min() <= labels.max() < nlist):
+                    raise ValueError(f"labels has a cell that does not exist ({nlist} cells)")
+                index._centroids, index._c_sq_norms = centroids, norms
+                index._set_lists(labels)
+        return index
 
     # --- searching ---------------------------------------------------------------------
 
