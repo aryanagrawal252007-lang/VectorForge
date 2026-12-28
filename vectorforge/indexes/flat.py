@@ -9,7 +9,7 @@ from numpy.typing import ArrayLike
 from vectorforge.indexes.base import CHUNK_QUERIES, MISSING_ID, Index
 from vectorforge.metrics import dot_product, normalize, squared_euclidean, squared_norms
 from vectorforge.persistence import load_folder, rebuilding, save_folder
-from vectorforge.quantize import ScalarQuantizer
+from vectorforge.quantize import ProductQuantizer, ScalarQuantizer
 from vectorforge.store import RowFilter, VectorStore
 from vectorforge.threads import run_chunks
 from vectorforge.topk import topk
@@ -48,6 +48,8 @@ class FlatIndex(Index):
         memory              the store: N x D x 4 B (int8: 1 B) + 12 B per vector + ~100 B per id (dict)
     """
 
+    _type = "flat"  # what a saved index's header calls it
+
     def __init__(self, dim: int, metric: str = "l2", *, storage: str = "float32") -> None:
         self._store = VectorStore(dim, metric, storage=storage)
 
@@ -75,7 +77,7 @@ class FlatIndex(Index):
 
     def build(self, ids: ArrayLike, vectors: ArrayLike) -> None:
         """Replace the contents. If the new data is invalid, the old contents are kept."""
-        store = VectorStore(self.dim, self.metric, storage=self.storage)
+        store = self._store.empty()
         store.add_batch(ids, vectors, train=True)  # raises before we touch self._store
         self._store = store
 
@@ -100,16 +102,16 @@ class FlatIndex(Index):
     # --- saving and loading (see Index.save and Index.load) ------------------------------
 
     def save(self, path: str | Path, *, metadata: np.ndarray | None = None) -> None:
-        header = {"type": "flat", **self._store.saved_header(), "params": {}}
+        header = {"type": self._type, **self._store.saved_header(), "params": {}}
         save_folder(path, header, self._store.saved_arrays(), metadata)
 
     @classmethod
     def load(cls, path: str | Path, *, mmap: bool = False) -> Self:
         """O(N) with mmap (the ids), O(ND) without. Every search reads all the vectors, so mmap
         only moves the reading from here to the first search."""
-        header, arrays = load_folder(path, "flat", mmap=mmap)
+        header, arrays = load_folder(path, cls._type, mmap=mmap)
         with rebuilding(path):
-            index = cls(header["dim"], header["metric"], **header["params"])
+            index = cls.__new__(cls)  # its settings are the store's: storage, and those of PQ
             index._store = VectorStore.from_saved(header, arrays)
         return index
 
@@ -181,6 +183,8 @@ def scan(
     # Where a query has fewer than k results, the places that are left stay as padding.
     ids = np.full((len(queries), k), MISSING_ID, dtype=np.int64)
     dists = np.full((len(queries), k), np.inf, dtype=np.float32)
+    if n == 0:  # a store of codes that never learned what they mean cannot score anything
+        return ids, dists
 
     def search_chunk(start: int, stop: int) -> None:
         d = store_distances(queries[start:stop], X, sq_norms, store.metric, store.quantizer)
@@ -200,7 +204,7 @@ def store_distances(
     vectors: np.ndarray,
     sq_norms: np.ndarray,
     metric: str,
-    quantizer: ScalarQuantizer | None = None,
+    quantizer: ScalarQuantizer | ProductQuantizer | None = None,
 ) -> np.ndarray:
     """(Q, N) distances, smaller = more similar, to vectors prepared the VectorStore way.
 
@@ -214,7 +218,12 @@ def store_distances(
     if metric == "cosine":  # vectors are already unit length: only the query is normalised
         queries = normalize(queries)
     if quantizer is not None:
-        dots = _code_dots(queries, vectors, quantizer)
+        if isinstance(quantizer, ProductQuantizer):
+            dots = _table_sums(quantizer.tables(queries, metric), vectors)
+            if metric == "l2":
+                return dots  # the tables hold squared distances already
+        else:
+            dots = _code_dots(queries, vectors, quantizer)
         if metric == "l2":  # as in squared_euclidean
             dots *= -2
             dots += squared_norms(queries)[:, None]
@@ -261,3 +270,30 @@ def _code_dots(
             np.matmul(weights, block.T, out=dots[:, start : start + _BLOCK_ROWS])
     dots += offsets[:, None]
     return dots
+
+
+def _table_sums(tables: np.ndarray, codes: np.ndarray, compiled: bool | None = None) -> np.ndarray:
+    """(Q, N): for every query and code, the entries of its m tables that the code names, added up.
+
+    tables (Q, m, k), codes (N, m). There is nothing to share between queries as in a matrix
+    multiply: each has its own tables. The NumPy version collects one piece at a time, for a block
+    of rows. Both add the pieces in the same order, so they give the same numbers, bit for bit.
+    `compiled` is for tests; None means compiled if Numba is installed.
+    """
+    sums = np.empty((len(tables), len(codes)), dtype=np.float32)
+    if compiled is not False:
+        try:
+            from vectorforge.indexes.pq_fast import table_sums
+        except ImportError:
+            if compiled:
+                raise
+        else:
+            table_sums(tables, np.ascontiguousarray(codes), sums)
+            return sums
+    for start in range(0, len(codes), _BLOCK_ROWS):
+        block = codes[start : start + _BLOCK_ROWS]
+        total = sums[:, start : start + _BLOCK_ROWS]
+        total[:] = 0
+        for j in range(codes.shape[1]):
+            total += tables[:, j][:, block[:, j]]
+    return sums

@@ -17,6 +17,7 @@ from vectorforge.indexes.hnsw import HNSWIndex
 from vectorforge.indexes.ivf import IVFIndex
 from vectorforge.indexes.kmeans import assign, kmeans, update_centroids
 from vectorforge.indexes.lsh import LSHIndex
+from vectorforge.indexes.pq import PQIndex
 from vectorforge.threads import run_chunks
 
 N, DIM = 2_000, 24
@@ -25,6 +26,7 @@ KINDS = {
     "flat": lambda metric: FlatIndex(DIM, metric),
     "flat, int8": lambda metric: FlatIndex(DIM, metric, storage="int8"),
     "ivf": lambda metric: IVFIndex(DIM, metric, nlist=40, nprobe=4),
+    "pq": lambda metric: PQIndex(DIM, metric, m=8, train_size=600),
     "lsh": lambda metric: LSHIndex(DIM, metric, n_tables=6, n_bits=9, n_probes=3),
     "hnsw": lambda metric: HNSWIndex(DIM, metric, m=8, ef_construction=40, ef_search=30),
     "hnsw in Python": lambda metric: HNSWIndex(

@@ -1168,3 +1168,75 @@ still has when more are added. Comparing a query with stored vectors uses the we
 stored vectors, so there both have to be decoded, inside the loop and without storing them
 (`hnsw_fast.distance_between`). Numba makes a second version of every compiled function for codes, from the same source.
 float32 indexes give the same graphs and results as before, bit for bit (checked with hashes against the old code).
+
+## PQIndex: Product Quantization (step 26)
+
+`vectorforge/quantize.py`: `ProductQuantizer`. `vectorforge/indexes/pq.py`: `PQIndex(dim, metric, m=16)`, or `index="pq"`
+in the engine. The benchmark is `benchmarks/bench_pq.py` (E15). It has not been run in full yet; the numbers below come from
+trials, which E15 lists too.
+
+**The idea.** Cut a vector into m pieces, and replace each piece by the number of the nearest of 256 typical pieces
+(centroids, found by our own k-means): m bytes per vector. At 128 dimensions and m = 16 that is 16 bytes instead of 512.
+Sixteen lists of 256 centroids can be combined in 256^16 ways, but only 4,096 short centroids are stored.
+
+**A search (ADC, asymmetric distance computation).** The squared distance to a vector is the sum over its pieces, and each
+piece can only be one of 256. So a query first computes the 256 possible summands of every piece (a table of m x 256).
+The distance to a code is then m lookups, added up. The query itself is not rounded.
+
+| | multiplications per query, N = 100K, D = 128 | bytes read |
+|---|---:|---:|
+| float32 | 12.8 million | 51.2 MB |
+| PQ, m = 16 | 33 thousand for the tables, then 1.6 million lookups | 1.6 MB |
+
+- **PQ alone is a poor index on our data:** recall@10 is 0.07 at m = 16. But 38% of the true top 10 are among the best 100 and 88%
+  among the best 500. As many picked at random from the query's own cluster would hold 10% and 50%. So PQ is a cheap
+  first step before exact distances (re-ranking), and m = 4 or 8 do little more than find the cluster.
+- **256 centroids per piece**, because their numbers fill one byte exactly. *Not chosen:* 16 centroids (half a byte), which
+  allow faster lookups with SIMD instructions but have larger errors.
+- **The pieces are the dimensions in their given order.** PQ treats them as independent. *Not chosen:* rotating the data
+  first so that this is truer (OPQ). It needs another training step, and on our synthetic data, which has no
+  structure inside a cluster, it could not help.
+- **10,240 training vectors by default** (40 per centroid). 65,536 took 5 times as long and gave the same recall. Real data may
+  need more: `train_size`.
+- **`build` learns the centroids**, and they are saved with the codes. Adding before a build is an error, for the same reason as
+  with int8. With fewer than 256 vectors the codebooks are smaller: every vector is a centroid, and nothing is rounded.
+  Vectors added later are rounded to those few, so build again once there are more. Asking for fewer than 256
+  training vectors (`train_size`) is an error.
+- **m must divide the dimension.** *Not chosen:* pieces of different lengths, which would make every loop more complicated.
+- **Cosine: vectors are normalised before training and before encoding**, by the store. What the codes stand for is not exactly
+  of length 1: on average shorter, because a centroid is a mean and lies further inside than its vectors (0.71 to 1.01 in
+  the trials). So a search divides by the true length: recall 0.081 with the division, 0.062 without.
+- **PQIndex is a FlatIndex with another store.** Both score everything, so filters, deletes, compaction, threads and files are the
+  same code. Only the distance function (`flat._table_sums`) and the settings differ. *Not chosen:* PQ as a storage of
+  HNSW too. Its links would be chosen by distances that cannot tell near vectors apart.
+- **Two versions of the lookup loop**, compiled and NumPy. They add the pieces in the same order and give the same numbers, bit for
+  bit. Many queries at a time gain nothing, because each has its own tables.
+- **Codes from a file are checked** if there are fewer than 256 centroids: a code without a centroid would make the compiled loop
+  read outside its table. With 256 every byte is valid.
+
+**`storage="pq"` and `PQIndex` are not two ways to do the same.** The storage is only how the store keeps its matrix: m bytes per row,
+and the codebooks to read them. It cannot search. PQIndex is the index that users create: it checks the settings (m, train_size),
+trains in `build`, and scores codes with tables. The storage is internal. FlatIndex and HNSWIndex refuse it with a message that
+names PQIndex, because it needs settings that they do not have. PQIndex uses it now, and IVF-PQ will (step 27).
+
+| storage | who offers it | bytes per vector at D = 128 |
+|---|---|---:|
+| `"float32"` | every index | 512 |
+| `"int8"` | FlatIndex, HNSWIndex | 128 |
+| `"pq"` | internal: PQIndex, later IVF-PQ | m, 16 by default |
+
+**Memory, 100K vectors, m = 16:** codes 1.60 MB + codebooks 0.13 MB + ids, lengths and the id -> row dict 12.84 MB = 14.57 MB,
+against 64.04 MB for float32. No original vectors are kept. The ids are now 88% of the index.
+
+**Proposal for step 27: where the vectors for re-ranking live.** Int8 in RAM by default, float32 as an option:
+
+- *Int8 in RAM:* 128 bytes per vector. Re-ranking 500 candidates takes 0.08 ms and loses 0.008 in recall against float32 (0.869
+  against 0.877). With the codes that is 144 bytes per vector instead of 512.
+- *Float32 in RAM:* exact, but 528 bytes per vector with the codes, more than without PQ.
+- *Disk:* `load(mmap=True)` can already do this without new code, for both. It is as fast as RAM once the system has the
+  file in its cache. A query that has to read from the disk took 50 ms, so it should be a choice and not the default.
+
+With better vectors in RAM, PQ saves no memory: int8 alone takes 128 bytes per vector and has a recall of 0.969 (E14), against
+144 bytes and 0.869. What PQ can then save is time, by reading 16 bytes per vector instead of 128 in the first step. It saves
+memory only when the better vectors are on disk, or left out. So step 27 has to compare IVF-PQ with re-ranking against IVF
+over int8 vectors, not only against float32.

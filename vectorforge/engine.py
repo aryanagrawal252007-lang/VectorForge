@@ -17,6 +17,7 @@ from vectorforge.indexes.flat import FlatIndex
 from vectorforge.indexes.hnsw import HNSWIndex
 from vectorforge.indexes.ivf import IVFIndex
 from vectorforge.indexes.lsh import LSHIndex
+from vectorforge.indexes.pq import PQIndex
 from vectorforge.metadata import MetadataStore, compile_filter
 from vectorforge.persistence import (
     IndexFileError,
@@ -33,6 +34,7 @@ INDEXES: dict[str, type[Index]] = {
     "ivf": IVFIndex,
     "hnsw": HNSWIndex,
     "lsh": LSHIndex,
+    "pq": PQIndex,
 }
 _KEPT_FILTERS = 8  # each holds N bytes + 8 per vector that passes (IVF: 16)
 

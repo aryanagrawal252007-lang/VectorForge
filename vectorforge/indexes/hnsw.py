@@ -373,7 +373,7 @@ class HNSWIndex(Index):
 
     def build(self, ids: ArrayLike, vectors: ArrayLike) -> None:
         """Replace the contents with these vectors. Invalid data keeps the old index."""
-        store = VectorStore(self.dim, self.metric, storage=self.storage)
+        store = self._store.empty()
         # Validates everything first; normalises for cosine, and rounds for int8.
         rows = store.add_batch(ids, vectors, train=True)
         self._store = store

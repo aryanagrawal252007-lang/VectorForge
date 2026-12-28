@@ -1536,3 +1536,91 @@ about 0.7 ms with codes and 2.4 ms with float32; with 32 queries at a time it is
 
 **Results.** Not measured yet: only the trials above, and a quick run of the script on 2K vectors. Nothing is known yet about
 HNSW on codes at 100K (predictions 6 to 8). `python benchmarks/bench_int8.py` writes the results (roughly 2 min).
+
+## E15. Product Quantization: bytes per vector and training size (step 26)
+
+**Question.** A vector is cut into m pieces, and every piece is replaced by the number of the nearest of 256 centroids: m
+bytes per vector. How do recall, time, memory and build time depend on m? How many training vectors do the centroids
+need? Is the correlation with the true distances a good measure of quality?
+
+**Predictions** (written before any code of the step; 100K x 128, l2, m = 4, 8, 16, 32, 1 thread):
+
+1. Memory: m bytes per vector, 32 times less than float32 at m = 16. A whole index at m = 16 takes 14.6 MB, only 4.4 times
+   less than Flat (64.0 MB), because ids and lengths stay.
+2. Recall@10 is poor without re-ranking: below 0.15 at m = 16 and 0.25 to 0.45 at m = 32, on both datasets.
+3. On clustered data the correlation of all distances is above 0.9 for every m, on random data only for m = 32. It says little
+   about recall: among the 1,000 nearest vectors it is much lower.
+4. Clustered data, m = 16: at least 85% of the true top 10 are among the 500 best, so re-ranking (step 27) can work.
+5. One query takes about 0.03 ms per byte of code, plus about 0.1 ms for the tables. At m = 16 that is 4 to 5 times faster than
+   float32 brute force, and about as fast as int8.
+6. 32 queries at a time gain nothing, because every query has its own tables. At m = 16 that makes PQ slower per query than
+   float32, which has the matrix multiply.
+7. More than about 10,000 training vectors (40 per centroid) hardly help: less than 0.02 in recall@10 at m = 16.
+8. The build time grows in proportion to the training vectors, and more slowly than m.
+
+1 is counting. 2 to 5 were informed by a trial with 100 queries, 10,000 training vectors and 10 rounds of k-means, with a
+browser open. 6 to 8 are guesses.
+
+Added after that trial, when the comparison with picking at random was added. "At random" means: that many vectors of the
+query's own cluster, without looking at them.
+
+9. A cluster has about 1,000 vectors, so picking 100, 500 or 1,000 of them at random finds about 0.10, 0.50 and nearly 1.00 of
+   the true top 10. This is counting.
+10. So finding them among the best 1,000 proves nothing on clustered data: random picks do as well as every m. Among the best
+    500, m = 4 (0.65 in the trial) is only a little better than chance. Among the best 100, m = 16 is about 4 times better
+    than chance (0.42 against 0.10).
+
+**Trials** (100K, a browser open: recalls and memory are reliable, times are rough). The finished index with its default settings,
+1,000 queries; the share of the true top 10 among the best 10, 100, 500 and 1,000:
+
+| data | m | best 10 (recall@10) | best 100 | best 500 | best 1,000 | correlation, all | among the 1,000 nearest |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| clustered | 4 | 0.020 | 0.167 | 0.657 | 0.996 | 0.931 | 0.451 |
+| clustered | 8 | 0.029 | 0.213 | 0.699 | 0.998 | 0.933 | 0.482 |
+| clustered | 16 | 0.070 | 0.381 | 0.880 | 1.000 | 0.939 | 0.608 |
+| clustered | 32 | 0.307 | 0.854 | 0.999 | 1.000 | 0.968 | 0.832 |
+| *clustered* | *at random from the query's own cluster* | *0.010* | *0.100* | *0.501* | *0.989* | | |
+| random | 4 | 0.012 | 0.056 | 0.158 | 0.236 | 0.526 | 0.148 |
+| random | 8 | 0.040 | 0.161 | 0.361 | 0.477 | 0.621 | 0.225 |
+| random | 16 | 0.137 | 0.447 | 0.737 | 0.842 | 0.763 | 0.352 |
+| random | 32 | 0.427 | 0.920 | 0.998 | 1.000 | 0.924 | 0.612 |
+| *random* | *at random from everywhere* | *0.000* | *0.001* | *0.005* | *0.010* | | |
+
+- *"Among the best 1,000" proves nothing on clustered data.* A cluster has about 1,000 vectors, so knowing the right cluster is
+  enough: 0.989 without looking at a single vector. Among the best 500, m = 4 (0.66) and m = 8 (0.70) are only a little better
+  than chance (0.50). The best 100 show the difference: 0.38 for m = 16 and 0.85 for m = 32, against 0.10.
+- *On random data PQ is far better than chance at every depth,* because there is no cluster that gives the answer away.
+
+Memory in MB, 100K vectors, clustered:
+
+| index | whole | codes | codebooks | ids, lengths, id -> row dict | original vectors kept |
+|---|---:|---:|---:|---:|---:|
+| Flat, float32 | 64.04 | | | 12.84 | 51.20 |
+| PQ, m = 4 | 13.37 | 0.40 | 0.13 | 12.84 | 0 |
+| PQ, m = 8 | 13.77 | 0.80 | 0.13 | 12.84 | 0 |
+| PQ, m = 16 | 14.57 | 1.60 | 0.13 | 12.84 | 0 |
+| PQ, m = 32 | 16.17 | 3.20 | 0.13 | 12.84 | 0 |
+
+The codes are 32 times smaller than the vectors at m = 16, but the whole index only 4.4 times: 88% of it are the ids.
+
+Re-ranking the best 500 of m = 16 with better vectors, for step 27 (clustered, 300 queries, one at a time; PQ alone has a recall of
+0.074 on them, and the 500 hold 0.877 of the true top 10):
+
+| where the better vectors are | recall@10 | ms to re-rank | MB per 100K vectors |
+|---|---:|---:|---:|
+| RAM, float32 | 0.877 | 0.06 | 51.2 in RAM |
+| RAM, int8 | 0.869 | 0.08 | 12.8 in RAM |
+| disk (memory-mapped), already in the system's cache | 0.877 | 0.06 | 51.2 on disk |
+| disk, not in the cache (the first 40 queries only, so another recall) | 0.870 | 50 | 51.2 on disk |
+
+- *A correlation above 0.9 does not mean a good index.* On clustered data m = 16 has 0.94, and a recall of 0.07. The
+  correlation mostly says that PQ knows which cluster is near. The order inside a cluster decides the recall.
+- *On random data the check "above 0.9" fails* for m = 4, 8 and 16.
+- *Training vectors, m = 16, clustered* (500 queries, up to 25 rounds): 2,560 give a recall of 0.077, 10,240 give 0.078,
+  25,600 give 0.073 and 65,536 give 0.077, in 0.5, 3.2, 6.8 and 15.7 s. Hence the default of 10,240.
+- *Cosine, m = 16* (200 queries), with and without dividing by the rounded vector's length: 0.081 and 0.062 on clustered
+  data, 0.188 and 0.181 on random data. The lengths are 0.81 to 1.01 and 0.71 to 0.94.
+- The scan of 100K codes takes about 0.03 ms per byte, plus 0.05 to 0.23 ms to make the tables in NumPy.
+
+**Results.** Not measured yet: only the trials above, and a quick run of the script on 4K vectors. `python
+benchmarks/bench_pq.py` writes the results (roughly 3 min).

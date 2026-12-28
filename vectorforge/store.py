@@ -9,9 +9,9 @@ from numpy.typing import ArrayLike
 
 from vectorforge.metrics import METRICS, normalize, squared_norms
 from vectorforge.persistence import check_array
-from vectorforge.quantize import ScalarQuantizer
+from vectorforge.quantize import LEVELS, PQSettings, ProductQuantizer, ScalarQuantizer
 
-STORAGES = ("float32", "int8")  # how a store keeps its vectors
+STORAGES = ("float32", "int8", "pq")  # how a store keeps its vectors
 _DECODE_ROWS = 8192  # codes decoded at a time, so that the temporary floats stay small
 TOMBSTONE = -1  # the id of a deleted row; users cannot take it, because -1 means "no result"
 
@@ -92,9 +92,13 @@ class VectorStore:
     distance to what is stored. The levels come from the first batch, which therefore has to be
     added with train=True and should be typical for all the others.
 
-    For cosine, rounding leaves lengths between about 0.996 and 1.004, which would count as
-    similarity. So a code stands for the decoded vector scaled back to length 1, and searches divide
-    by the length in sq_norms (E14: recall 0.97 instead of 0.95 on clustered data).
+    storage="pq" keeps one byte per piece of a vector, so m bytes instead of 4 x D
+    (ProductQuantizer; `pq` has its settings). Everything said about int8 holds for it too. It is
+    internal: PQIndex uses it, and FlatIndex and HNSWIndex refuse it (DESIGN.md, step 26).
+
+    For cosine, int8 leaves lengths between about 0.996 and 1.004 (PQ: 0.7 and 1), which would
+    count as similarity. So a code stands for the decoded vector scaled back to length 1, and searches divide
+    by the length in sq_norms (E14, clustered data: recall 0.97 instead of 0.95).
 
     Complexity:
         add                O(D) amortised; O(ND) on the occasional resize
@@ -102,7 +106,8 @@ class VectorStore:
         delete of B        O(B + tombstones)
         compact            O(ND)
         row_of, `in`       O(1) on average (hash table)
-        memory             capacity x D x 4 B, or 1 B for int8 (up to 2x the rows stored)
+        memory             capacity x D x 4 B (int8: x D x 1 B, pq: x m x 1 B), and up to 2x
+                           as many rows as are stored
                            + 12 B per row (int64 id, float32 norm)
                            + ~95-115 B per id for the dict (measured with tracemalloc)
     """
@@ -114,6 +119,7 @@ class VectorStore:
         initial_capacity: int = 1024,
         *,
         storage: str = "float32",
+        pq: PQSettings | None = None,
     ) -> None:
         if isinstance(dim, bool) or not isinstance(dim, int | np.integer) or dim < 1:
             raise ValueError(f"dim must be a positive integer, got {dim!r}")
@@ -123,14 +129,17 @@ class VectorStore:
             raise ValueError(f"initial_capacity must be at least 1, got {initial_capacity}")
         if storage not in STORAGES:
             raise ValueError(f"unknown storage {storage!r}, expected one of {STORAGES}")
+        if (storage == "pq") != (pq is not None):
+            raise ValueError("storage 'pq' needs its settings, which only PQIndex has: use PQIndex")
         self._dim = int(dim)
         self._metric = metric
         self._storage = storage
-        self._quantizer: ScalarQuantizer | None = None  # int8: the levels, once trained
+        self._pq = pq
+        self._quantizer: ScalarQuantizer | ProductQuantizer | None = None  # once trained
         self._size = 0  # rows in use, dead ones too; rows [size:capacity] are spare room
         # np.empty does not fill the memory: only rows [:size] are ever read.
-        kind = np.uint8 if storage == "int8" else np.float32
-        self._data = np.empty((initial_capacity, self._dim), dtype=kind)
+        kind = np.float32 if storage == "float32" else np.uint8
+        self._data = np.empty((initial_capacity, self._width), dtype=kind)
         self._sq_norms = np.empty(initial_capacity, dtype=np.float32)
         self._row_to_id = np.empty(initial_capacity, dtype=np.int64)
         self._id_to_row: dict[int, int] = {}  # live vectors only
@@ -149,13 +158,27 @@ class VectorStore:
 
     @property
     def storage(self) -> str:
-        """How the vectors are kept: "float32" or "int8"."""
+        """How the vectors are kept: "float32", "int8" or "pq"."""
         return self._storage
 
     @property
-    def quantizer(self) -> ScalarQuantizer | None:
-        """What the codes of an int8 store mean. None for float32, and before the first batch."""
+    def quantizer(self) -> ScalarQuantizer | ProductQuantizer | None:
+        """What the codes mean. None for float32, and before the first batch."""
         return self._quantizer
+
+    @property
+    def pq(self) -> PQSettings | None:
+        """The settings of storage "pq", None for the others."""
+        return self._pq
+
+    @property
+    def _width(self) -> int:
+        """Columns of the matrix: one per number of a vector, or for PQ one per piece."""
+        return self._dim if self._pq is None else self._pq.m
+
+    def empty(self) -> Self:
+        """A new store with the same settings and nothing in it, for an index to build into."""
+        return type(self)(self._dim, self._metric, storage=self._storage, pq=self._pq)
 
     @property
     def capacity(self) -> int:
@@ -166,10 +189,10 @@ class VectorStore:
         """The stored vectors, (N, D) float32: a read-only view, not a copy.
 
         Ask for it again after inserting: a resize moves the data to a new array.
-        For int8 it is a new array with all of them decoded, 4 times the memory of the codes. So
-        searches use `data` or `take` instead.
+        For codes it is a new array with all of them decoded, many times the memory of the codes.
+        So searches use `data` or `take` instead.
         """
-        if self._storage == "int8":
+        if self._storage != "float32":
             return _read_only(self.take(np.arange(self._size)))
         return self.data
 
@@ -190,7 +213,7 @@ class VectorStore:
 
     @property
     def sq_norms(self) -> np.ndarray:
-        """||x||^2 of every stored row, (N,) float32 (pass as x_sq_norms for L2 search). For int8 of
+        """||x||^2 of every stored row, (N,) float32 (pass as x_sq_norms for L2 search). For codes of
         the decoded row; for cosine that is not exactly 1, and similarities are divided by it."""
         return _read_only(self._sq_norms[: self._size])
 
@@ -267,21 +290,24 @@ class VectorStore:
 
         All-or-nothing: every check runs before anything is written. O(BD) amortised.
 
-        `train` is for int8: take the range of every dimension from this batch. An index does so in
-        its `build`. Taking it from whatever comes first would be a trap: from a single vector,
-        every range is one point, and all later vectors would be rounded to it.
+        `train` is for codes: learn from this batch what they mean (int8: the range of every
+        dimension, pq: the centroids). An index does so in its `build`. Learning from whatever comes
+        first would be a trap: after a single vector, all later ones would be rounded to it.
         """
         ids, vectors = self._validate(ids, vectors)
         if self._metric == "cosine":
             vectors = normalize(vectors)  # a new array: the caller's data is not changed
         sq_norms = None
-        if self._storage == "int8" and len(vectors):
+        if self._storage != "float32" and len(vectors):
             if train and self._size == 0:
-                self._quantizer = ScalarQuantizer.train(vectors)
+                if self._pq is None:
+                    self._quantizer = ScalarQuantizer.train(vectors)
+                else:
+                    self._quantizer = ProductQuantizer.train(vectors, self._pq)
             if self._quantizer is None:
                 raise RuntimeError(
-                    "int8 storage does not know the range of the values yet: call "
-                    "build(ids, vectors) first"
+                    f"{self._storage} storage has to learn from typical vectors before any can be "
+                    "added: call build(ids, vectors) first"
                 )
             vectors, sq_norms = self._encode(vectors)
         start, end = self._size, self._size + len(ids)
@@ -367,13 +393,14 @@ class VectorStore:
         """What a saved index's header says about its store: `count` live vectors in `rows`
         rows. Version 1 of the format had no tombstones and no `rows`, and files from before int8
         have no `storage`."""
-        return {
+        header = {
             "dim": self._dim,
             "metric": self._metric,
             "storage": self._storage,
             "count": len(self),
             "rows": self._size,
         }
+        return header if self._pq is None else header | {"pq": self._pq._asdict()}
 
     def saved_arrays(self) -> dict[str, np.ndarray]:
         """The arrays to save, by file name: only the rows in use, dead ones too, as views.
@@ -381,12 +408,15 @@ class VectorStore:
         The norms could be computed again, but that means reading every vector, which is what
         a memory-mapped load avoids. The id -> row dict is made again from the ids.
 
-        int8: the codes and their levels. The levels are missing if there was no vector yet.
+        Codes come with what they mean: the levels (int8) or the centroids (pq). Those are missing
+        if there was no vector yet.
         """
         others = {"sq_norms": self.sq_norms, "ids": self.row_to_id}
         if self._storage == "float32":
             return {"vectors": self.data, **others}
-        if self._quantizer is not None:
+        if isinstance(self._quantizer, ProductQuantizer):
+            others |= {"codebooks": self._quantizer.codebooks}
+        elif self._quantizer is not None:
             others |= {"code_low": self._quantizer.low, "code_step": self._quantizer.step}
         return {"codes": self.data, **others}
 
@@ -404,13 +434,22 @@ class VectorStore:
         in memory, twice as big: all the vectors of a memory-mapped file too.
         """
         storage = header.get("storage", "float32")
-        store = cls(header["dim"], header["metric"], initial_capacity=1, storage=storage)
+        pq = PQSettings(**header["pq"]) if storage == "pq" else None
+        store = cls(header["dim"], header["metric"], initial_capacity=1, storage=storage, pq=pq)
         n = header.get("rows", header["count"])
         if storage == "float32":
             store._data = check_array(arrays, "vectors", np.float32, (n, store.dim))
         else:
-            store._data = check_array(arrays, "codes", np.uint8, (n, store.dim))
-            if n or "code_low" in arrays:  # otherwise nothing was ever stored
+            store._data = check_array(arrays, "codes", np.uint8, (n, store._width))
+            if pq is not None and (n or "codebooks" in arrays):
+                store._quantizer = ProductQuantizer(arrays["codebooks"])  # checks its shape
+                k = store._quantizer.k
+                check_array(arrays, "codebooks", np.float32, (pq.m, k, store.dim // pq.m))
+                # A code without a centroid would make a search read outside its tables. With 256
+                # centroids every byte has one, so the codes need not be read.
+                if k < LEVELS and n and store._data.max() >= k:
+                    raise ValueError("codes.npy holds the number of a centroid that does not exist")
+            elif pq is None and (n or "code_low" in arrays):  # otherwise nothing was ever stored
                 store._quantizer = ScalarQuantizer(
                     check_array(arrays, "code_low", np.float32, (store.dim,)),
                     check_array(arrays, "code_step", np.float32, (store.dim,)),
