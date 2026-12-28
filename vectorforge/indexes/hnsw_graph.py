@@ -7,6 +7,7 @@ holds no vectors and computes no distances.
 
 import math
 from collections import deque
+from typing import NamedTuple
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -48,6 +49,20 @@ def _grown(array: np.ndarray, rows: int, fill: int) -> np.ndarray:
     out = np.full((rows, *array.shape[1:]), fill, dtype=array.dtype)
     out[: array.shape[0]] = array
     return out
+
+
+class GraphArrays(NamedTuple):
+    """The arrays a LayeredGraph is made of (its docstring gives the layout), for compiled code.
+
+    Numba cannot use a Python object such as LayeredGraph, but it can use a tuple of arrays.
+    """
+
+    links0: np.ndarray
+    count0: np.ndarray
+    levels: np.ndarray
+    upper_start: np.ndarray
+    upper: np.ndarray
+    upper_count: np.ndarray
 
 
 class LayeredGraph:
@@ -127,11 +142,23 @@ class LayeredGraph:
     @property
     def nbytes(self) -> int:
         """Bytes held by the graph's arrays: the allocated capacity, not only the part in use."""
-        arrays = (
+        return sum(a.nbytes for a in self.arrays())
+
+    @property
+    def capacity(self) -> int:
+        """How many nodes fit before the arrays have to grow."""
+        return self._levels.shape[0]
+
+    def arrays(self) -> GraphArrays:
+        """The graph's own arrays at full capacity: no copy, and writable.
+
+        For hnsw_fast only. Writing to them skips every check that set_neighbors makes, so the
+        writer has to keep the rules itself. Ask again after add_node: growing replaces them.
+        """
+        return GraphArrays(
             self._links0, self._count0, self._levels,
             self._upper_start, self._upper, self._upper_count,
         )  # fmt: skip
-        return sum(a.nbytes for a in arrays)
 
     def max_degree(self, layer: int) -> int:
         """2M on layer 0, M above: layer 0 does the precise search and needs the extra links."""

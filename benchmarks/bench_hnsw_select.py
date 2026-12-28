@@ -113,8 +113,9 @@ def run():
         flat_ms = latency_stats(time_queries(flat, ds.queries, K))["mean_ms"]
         print(f"{kind} {n:,}: brute force {flat_ms:.3f} ms per query", flush=True)
         for selection in SELECTIONS:
+            # E6 measured the Python version, not the compiled one of step 19.
             index = HNSWIndex(DIM, m=M, ef_construction=EF_CONSTRUCTION, selection=selection,
-                              seed=SEED)  # fmt: skip
+                              seed=SEED, compiled=False)  # fmt: skip
             build_s = build_index(index, ds)
             stats = graph_stats(index.graph, true_ids[:, :K])
             builds.append({
@@ -288,7 +289,8 @@ LENGTHS_CSV = RESULTS_DIR / "hnsw_select_lengths.csv"
 def build_plain(case):
     kind, n, selection, m = case
     ds = MAKERS[kind](n, DIM, n_queries=N_QUERIES, seed=SEED)
-    index = HNSWIndex(DIM, m=m, ef_construction=EF_CONSTRUCTION, selection=selection, seed=SEED)
+    index = HNSWIndex(DIM, m=m, ef_construction=EF_CONSTRUCTION, selection=selection, seed=SEED,
+                      compiled=False)  # fmt: skip
     build_index(index, ds)
     return index
 

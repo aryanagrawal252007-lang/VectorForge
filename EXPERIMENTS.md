@@ -7,10 +7,10 @@ numbers in `benchmarks/results/`, plots in `benchmarks/plots/`.
 **Methodology used by every bench.** Fixed seeds; one warm-up call before timing;
 `time.perf_counter`; mean and p95 reported; outputs checked for correctness before they are
 timed. **BLAS is pinned to one thread** (`OPENBLAS_NUM_THREADS=1`, set at the top of each
-script): our approximate indexes search with single-threaded Python, so a multi-threaded brute
-force would mix "better algorithm" with "more cores", and on this laptop OpenBLAS's default of
-16 threads made small matrix multiplies up to 15x slower (see E2). Thread scaling is its own
-experiment (step 23). Machine for all entries: 13th Gen Intel Core i7-1360P (16 logical CPUs,
+script, before NumPy is imported: OpenBLAS reads it only then, see E8): our approximate indexes
+search on a single thread, so a multi-threaded brute force would mix "better algorithm" with "more
+cores", and on this laptop OpenBLAS's default of 16 threads made small matrix multiplies up to 15x
+slower (see E2). Thread scaling is its own experiment (step 23). Machine for all entries: 13th Gen Intel Core i7-1360P (16 logical CPUs,
 performance + efficiency cores), Python 3.14.4, NumPy 2.5.5, OpenBLAS 0.3.34. **Since E5, runs are
 made with the browsers closed**: with swap full, brute force's batched search ran at half speed
 (E5, Measurement noise).
@@ -630,8 +630,9 @@ point misses on layer 0; the last column is their share of the queries' true top
 
 The 100K graphs were built four at a time, each on its own fast core. Inserting the same 1,000
 vectors into the default graph took 1.25x longer with four running than alone; the estimate divides
-by that. Random 100K took 575 s and left **2,201 nodes (2.2%) unreached**, which are 0.02% of the
-true neighbours. Brute force stores 64.0 MB; IVF at 100K builds in 0.2-15 s.
+by that. It turned out too high: E8 built the default graph alone in 206 s, not 287 s. Random 100K
+took 575 s and left **2,201 nodes (2.2%) unreached**, which are 0.02% of the true neighbours. Brute
+force stores 64.0 MB; IVF at 100K builds in 0.2-15 s.
 
 ![HNSW build time, memory and what ef_construction buys](benchmarks/plots/hnsw_build.png)
 
@@ -699,3 +700,161 @@ ef_construction were varied one at a time, so their combinations are untested, a
 tried on random data. Batched HNSW from ef_search 100 up was timed on 200 queries instead of 1,000.
 The 100K build times are inflated by sharing, and the M = 8 build ran partly with fewer neighbours,
 so compare them loosely.
+
+## E8. HNSW compiled with Numba: before and after, and M = 16 against 32 again (step 19)
+
+**Question.** (1) How much faster are building and searching when the inner loops run as machine
+code? (2) Is it still the same graph, with the same answers? (3) How does HNSW now compare with
+brute force and IVF? (4) E7 found M = 32 better than M = 16 at equal time, while Python overhead hid
+the extra vectors it scores. Is it still better?
+
+**Setup.** The data of E7: `make_clustered` (100 clusters, spread 0.5) and `make_random`, 128-D, seed
+0, 1,000 queries, L2, k = 10, ef_construction 100. Python and compiled, M = 16, on clustered data;
+compiled, M = 16 and 32, on both. BLAS 1 thread, laptop on mains, browsers closed, everything timed
+on one performance core with nothing else running. The compiler's own time is not included.
+
+**Command.** `python benchmarks/bench_hnsw_fast.py` (13 min) → `results/hnsw_fast.csv`,
+`results/hnsw_fast_builds.csv`, `plots/hnsw_fast.png`, `plots/hnsw_fast_m.png`.
+
+**Result 1: before and after** (clustered, M = 16; recall is the same in both versions):
+
+| N | | recall@10 | Python | compiled | faster |
+|---:|---|---:|---:|---:|---:|
+| 1K | build | | 1.52 s | 0.035 s | 43x |
+| 1K | one query, ef_search 50 | 1.000 | 0.83 ms | 0.028 ms | 30x |
+| 1K | batched QPS, ef_search 50 | 1.000 | 1,219 | 67,450 | 55x |
+| 10K | build | | 19.1 s | 0.47 s | 41x |
+| 10K | one query, ef_search 50 | 1.000 | 0.81 ms | 0.028 ms | 29x |
+| 10K | batched QPS, ef_search 50 | 1.000 | 1,248 | 69,443 | 56x |
+| 100K | build | | 206 s | 8.1 s | 25x |
+| 100K | one query, ef_search 50 | 0.957 | 1.08 ms | 0.076 ms | 14x |
+| 100K | batched QPS, ef_search 50 | 0.957 | 942 | 16,256 | 17x |
+
+Clustered 100K in full ("speedup" = over brute force's 2.73 ms one at a time, 1,312 QPS batched):
+
+| ef_search | recall@10 | Python ms | compiled ms | p95 ms | faster | speedup | batched QPS | batched speedup |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 | 0.658 | 0.480 | 0.035 | 0.042 | 13.7x | 77.8x | 46,417 | 35.4x |
+| 20 | 0.818 | 0.639 | 0.047 | 0.054 | 13.7x | 58.5x | 29,782 | 22.7x |
+| 50 | 0.957 | 1.077 | 0.076 | 0.090 | 14.2x | 36.1x | 16,256 | 12.4x |
+| 100 | 0.992 | 1.736 | 0.111 | 0.139 | 15.6x | 24.5x | 10,455 | 8.0x |
+| 200 | 0.998 | 2.710 | 0.166 | 0.220 | 16.3x | 16.4x | 6,674 | 5.1x |
+| 400 | 1.000 | 3.790 | 0.260 | 0.354 | 14.6x | 10.5x | 4,180 | 3.2x |
+
+![HNSW before and after compiling](benchmarks/plots/hnsw_fast.png)
+
+- **One query at a time carries a fixed cost of about 12-14 µs** (at small ef_search) in the Python
+  part of `search` (checking the input, translating ids). A batch pays it once. At 1K and ef_search 10
+  it is three quarters of the 16 µs.
+- **Why less is gained at 100K than at 10K** (batched, ef_search 50: 17x against 56x). Time per scored
+  vector moves in opposite directions: Python 2.53 → 1.46 µs, compiled 0.045 → 0.085 µs. At 100K each
+  expanded node brings about 12 new vectors instead of 6, so Python spreads the fixed cost of a NumPy
+  call over more of them. The compiled code has no such cost, but 100K vectors take 51 MB, more than the
+  18 MB L3 cache, while 10K take 5 MB. Waiting for memory is the likely reason it slows down; it was not
+  measured.
+
+**Result 2: the graph.** Every neighbour list of the two versions compared (clustered, M = 16):
+
+| N | lists | other links | same links, other order | searches with other ids (of 6,000) |
+|---:|---:|---:|---:|---:|
+| 1K | 1,063 | 0 | 0 | 0 |
+| 10K | 10,675 | 0 | 1 | 0 |
+| 100K | 106,663 | 26 | 11 | 1 |
+
+The algorithm is the same; the last digit of a distance is not, because the compiled loop adds the
+products in another order. When two candidates are almost equally far, that can swap them: 0.03% of
+the lists at 100K. Against E7's files, which also cover random data and M = 32, recall@10 differs by at
+most 0.0003, the vectors scored per query by at most 0.16, and the unreachable nodes by 1 (2,200
+instead of 2,201 on random 100K).
+
+**Result 3: the fastest setting per target** (HNSW: M/ef_construction/ef_search, compiled; IVF:
+nlist/nprobe, from E5; "batched" is each index's fastest batched setting):
+
+| Data | recall@10 >= | HNSW | one at a time | batched | IVF | one at a time | batched |
+|---|---:|---|---:|---:|---|---:|---:|
+| clustered 1K | 0.95 | 16/100/10 | 0.016 ms, 4.1x | 2.1x | 256/8 | 0.053 ms, 1.2x | 0.4x |
+| clustered 10K | 0.95 | 16/100/20 | 0.022 ms, 8.0x | 8.4x | 64/1 | 0.058 ms, 2.9x | 2.4x |
+| clustered 100K | 0.90 | 32/100/20 | 0.056 ms, 48.5x | 18.2x | 1024/8 | 0.218 ms, 12.6x | 5.4x |
+| clustered 100K | 0.95 | 16/100/50 | 0.076 ms, 36.1x | 12.4x | 256/4 | 0.240 ms, 11.5x | 3.8x |
+| clustered 100K | 0.99 | 16/100/100 | 0.111 ms, 24.5x | 8.0x | 256/4 | 0.240 ms, 11.5x | 3.8x |
+| random 10K | 0.95 | 32/100/100 | 0.115 ms, 1.5x | 0.8x | 64/64 | 0.577 ms, 0.3x | 0.2x |
+| random 100K | 0.90 | 32/100/400 | 1.296 ms, 2.1x | 0.6x | 64/64 | 12.92 ms, 0.2x | 0.1x |
+| random 100K | 0.95 | not reached (best 0.939) | - | - | 64/64 | 12.92 ms, 0.2x | 0.1x |
+
+IVF 256/4 measured again in this run: 0.246 ms at recall 0.9999.
+
+**Result 4: M = 16 against 32, compiled.** "M = 16 in the same time" is read off M = 16's curve at the
+time M = 32 needed:
+
+| Data | ef_search | recall, M = 16 | M = 32 | ms, M = 16 | M = 32 | M = 16 in the same time |
+|---|---:|---:|---:|---:|---:|---:|
+| clustered 10K | 10 | 0.943 | 0.949 | 0.019 | 0.020 | **0.953** |
+| clustered 10K | 20 | 0.991 | 0.993 | 0.022 | 0.023 | 0.992 |
+| clustered 100K | 10 | 0.658 | **0.760** | 0.035 | 0.041 | 0.739 |
+| clustered 100K | 20 | 0.818 | **0.902** | 0.047 | 0.056 | 0.864 |
+| clustered 100K | 50 | 0.957 | **0.989** | 0.076 | 0.086 | 0.967 |
+| clustered 100K | 100 | 0.992 | **0.999** | 0.111 | 0.120 | 0.993 |
+| random 100K | 10 | 0.155 | 0.231 | 0.036 | 0.058 | **0.264** |
+| random 100K | 50 | 0.402 | **0.559** | 0.097 | 0.164 | 0.534 |
+| random 100K | 200 | 0.696 | **0.860** | 0.354 | 0.629 | 0.774 |
+
+![M = 16 against 32](benchmarks/plots/hnsw_fast_m.png)
+
+M = 32 now does take longer at the same ef_search (it did not in E7), so its lead shrinks, but on
+clustered 100K it does not disappear. On random 100K it leads only above a recall of about 0.5, and on
+the smaller clustered sets the two are equal within 0.005.
+
+**Why M = 32 keeps a lead:** time is not proportional to the vectors scored. Work per query on clustered
+100K, counted once on 400 queries, starting from M = 16 at ef_search 50:
+
+| Change | vectors scored | nodes expanded | time | recall@10 |
+|---|---:|---:|---:|---:|
+| ef_search 50 → 100 | 1.29x | **1.83x** | 1.47x | 0.957 → 0.992 |
+| M = 16 → 32 | 1.19x | 0.97x | 1.14x | 0.957 → 0.989 |
+
+A larger ef_search expands many more nodes, and most neighbours of those have been visited already: at
+ef_search 100 the walk reads 2,399 links to find 940 new vectors. M = 32 finds more new vectors per
+expanded node.
+
+**Choices inside the compiled walk** (one-off measurements on clustered 100K, on battery, so compare
+only within a row; the scripts were not kept):
+
+| | with | without |
+|---|---:|---:|
+| one sorted array instead of two heaps, ef_search 10 | 30 µs | 50 µs |
+| the same, ef_search 50 | 126 µs | 204 µs |
+| the same, ef_search 400 | 587 µs | 629 µs |
+| SIMD (allowing the sum to be reordered), one distance | 18 ns | 90-116 ns |
+
+**Predictions** (written before the code, for clustered 100K):
+
+| # | Prediction | Result | Verdict |
+|---:|---|---|---|
+| 1 | Same links at 1K and 10K; under 0.1% of the lists differ at 100K | 0, 0 and 0.03% | right |
+| 2 | A query at ef_search 50 drops from 1.1 ms to about 0.1 ms | 1.08 → 0.076 ms | right |
+| 3 | The build drops from about 290 s to about 30 s | 206 → 8.1 s | wrong: both numbers were too high |
+| 4 | HNSW beats IVF's 0.24 ms at recall 0.95 | 0.076 ms | right |
+| 5 | M = 32's lead almost disappears: in its 0.086 ms at ef_search 50, M = 16 reaches about 0.98 | 0.967 against 0.989 | wrong: it assumed time follows the vectors scored |
+
+**What it shows.**
+- **E7's diagnosis was right:** the algorithm was fine and Python was the bottleneck. The same walk over
+  the same graph is 14-38x faster per query and 16-73x faster in batches.
+- **On clustered 100K, HNSW is now the fastest index** up to recall 0.99: 3.2x faster than IVF at
+  0.95 and 2.2x at 0.99. **Near recall 1.000 they are about equal**: HNSW needs 0.180 ms for 0.9997 and
+  0.281 ms for 1.0000 (M = 32), IVF 0.246 ms for 0.9999. The comparison favours HNSW a little: IVF's
+  loop is still NumPy.
+- **On random data brute force still wins** for batches and for recall 0.95 and above at 100K.
+- **M stays 16 by default.** It has the fastest setting for recall 0.95 and 0.99 on every clustered size
+  and uses 79.3 MB instead of 92.1 MB. M = 32 is worth it when clusters are large and memory is not
+  scarce. Step 30 repeats this on real embeddings.
+
+**Two runs were thrown away.** The first ran with 16 BLAS threads although its header said 1: the
+script imported NumPy before it set the limit. It showed as brute force taking 0.244 ms on clustered
+10K but 0.135 ms on random, and as IVF 1024/8 having recall 0.922 instead of 0.926 with the same seed.
+E1-E7 set the limit first and are not affected. In the second a browser was open, and brute force on
+clustered 100K took 3.26 ms instead of 2.75. In the run reported here, brute force agrees with E7 within
+7% and the Python version is 2-6% faster than in E7. The compiled code uses no BLAS, and its times
+agree with those of the first run within 10%.
+
+**Limits.** One seed, one build per setting, synthetic data with clean clusters, one laptop. The two
+versions were compared list by list on clustered data with M = 16 only.

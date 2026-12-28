@@ -18,8 +18,13 @@ dependencies = [
 vectorforge = "vectorforge.cli:app"
 
 [project.optional-dependencies]
+# Compiles HNSW's inner loops. Without it the same algorithm runs in Python, only slower.
+fast = [
+    "numba>=0.68",
+]
 dev = [
     "pytest>=8",
+    "numba>=0.68",  # so that the tests cover the compiled HNSW too
     "ruff==0.17.8",
 ]
 # Only for the scripts in benchmarks/ (plots); the engine itself never imports it.

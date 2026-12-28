@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from vectorforge.datasets import make_clustered, make_random
+from vectorforge.indexes import hnsw as hnsw_module
 from vectorforge.indexes.flat import FlatIndex
 from vectorforge.indexes.hnsw import (
     HNSWIndex,
@@ -16,6 +17,22 @@ from vectorforge.indexes.hnsw import (
     select_simple,
 )
 from vectorforge.indexes.hnsw_graph import LayeredGraph, draw_levels, level_multiplier
+
+
+@pytest.fixture(params=["python", "compiled"], scope="module", autouse=True)
+def version(request):
+    """Run every test in this file with both versions of the inner loops: an index that does not
+    ask for one gets this one. (Tests of search_layer itself simply run twice.)"""
+    if request.param == "compiled":
+        pytest.importorskip("numba")
+    load = hnsw_module._load_compiled
+    wanted = request.param == "compiled"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            hnsw_module, "_load_compiled", lambda asked: load(wanted if asked is None else asked)
+        )
+        yield request.param
+
 
 # --- the 6-node graph from the lesson: query q = (0, 0), squared Euclidean distances ------
 
@@ -394,8 +411,9 @@ def test_levels_come_from_the_seeded_generator(built):
     assert built.graph.levels.tolist() == expected.tolist()
 
 
-def test_memory_is_store_plus_graph(built):
-    assert built.nbytes == built._store.nbytes + built.graph.nbytes
+def test_memory_is_store_plus_graph_plus_the_marks_of_compiled_code(built):
+    marks = 4 * built.graph.capacity if built.compiled else 0
+    assert built.nbytes == built._store.nbytes + built.graph.nbytes + marks
 
 
 # --- links in both directions, and shrinking --------------------------------------------
@@ -614,8 +632,6 @@ def test_an_overflowing_list_is_cut_back_by_the_rule_seen_from_that_node(selecti
 
 
 def test_each_layer_down_starts_from_all_candidates_of_the_layer_above(monkeypatch):
-    from vectorforge.indexes import hnsw as hnsw_module
-
     calls = []
     real = hnsw_module.search_layer
 
@@ -625,7 +641,7 @@ def test_each_layer_down_starts_from_all_candidates_of_the_layer_above(monkeypat
         return ids, dists
 
     vectors, _ = small_data(n=200)
-    index = HNSWIndex(8, m=4, ef_construction=20)
+    index = HNSWIndex(8, m=4, ef_construction=20, compiled=False)  # the spy needs Python code
     index.build(np.arange(199), vectors[:199])
     top = index.graph.max_level
     index._rng = FixedLevel(top)  # the next node gets the top level: searched on every layer

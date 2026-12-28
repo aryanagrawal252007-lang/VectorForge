@@ -4,11 +4,15 @@ search_layer is the one routine every HNSW operation uses: going down through th
 (ef = 1), the final search on layer 0 (ef = ef_search) and, when a node is inserted, the search
 for its neighbours (ef = ef_construction). select_simple and select_heuristic choose a node's
 links from those candidates.
+
+hnsw_fast.py holds the same routines compiled with Numba. HNSWIndex uses them when Numba is
+installed; the Python versions here are the reference they are tested against.
 """
 
 import heapq
 from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 from typing import NamedTuple, Self
 
 import numpy as np
@@ -23,6 +27,7 @@ from vectorforge.indexes.hnsw_graph import (
     draw_levels,
     level_multiplier,
 )
+from vectorforge.metrics import normalize
 from vectorforge.store import VectorStore
 
 SELECTIONS = ("heuristic", "simple")
@@ -174,6 +179,25 @@ def select_heuristic(dists: np.ndarray, pair: np.ndarray, m: int) -> np.ndarray:
 # --- the index ---------------------------------------------------------------------------
 
 
+def _load_compiled(compiled: bool | None) -> ModuleType | None:
+    """The hnsw_fast module, or None for the Python version.
+
+    Imported here and not at the top of the file: Numba is optional, and importing it takes
+    long enough to notice in commands that never touch an HNSW index.
+    """
+    if compiled is False:
+        return None
+    try:
+        from vectorforge.indexes import hnsw_fast
+    except ImportError as error:  # not installed, or it does not support this NumPy
+        if compiled is None:
+            return None
+        raise ImportError(
+            f"compiled=True needs Numba (pip install 'vectorforge[fast]'): {error}"
+        ) from error
+    return hnsw_fast
+
+
 class HNSWIndex(Index):
     """Hierarchical Navigable Small World graph: find neighbours by walking a layered graph.
 
@@ -199,13 +223,20 @@ class HNSWIndex(Index):
     graph depends on the insertion order and the seed (the levels): the same data, order and
     seed always give the same graph.
 
+    `compiled` chooses who runs the inner loops: True for Numba's machine code (hnsw_fast), False
+    for the Python code in this file, None (default) for compiled code if Numba is installed.
+    Both make the same choices. The compiled walk keeps one sorted array instead of two heaps,
+    O(ef) instead of O(log ef) per admitted node, which is faster for any usual ef. The first
+    build or search after installing waits some seconds for the compiler.
+
     Complexity (N vectors, D dimensions, M links, v nodes visited by one search_layer):
         insert   on each of its layers: search_layer with ef_construction (v x D), the
                  heuristic's ef_c x ef_c distance matrix, and up to M links back, each of
                  which may shrink a list ((2M)^2 x D)
         build    N inserts; the paper reports O(N log N) in total
         search   one greedy search_layer per upper layer + one with ef_search on layer 0
-        memory   the store + the graph: (8M + 16) B per node plus upper rows, ~149 B at M = 16
+        memory   the store + the graph: (8M + 16) B per node plus upper rows, ~149 B at M = 16;
+                 compiled code adds 4 B per node of visited marks
     """
 
     def __init__(
@@ -218,6 +249,7 @@ class HNSWIndex(Index):
         *,
         selection: str = "heuristic",
         seed: int = 0,
+        compiled: bool | None = None,
     ) -> None:
         """ef_construction must be at least M: fewer candidates than M cannot give M links."""
         _check_int("M", m, 2)
@@ -225,6 +257,8 @@ class HNSWIndex(Index):
         _check_int("ef_search", ef_search, 1)
         if selection not in SELECTIONS:
             raise ValueError(f"selection must be one of {SELECTIONS}, got {selection!r}")
+        if compiled is not None and not isinstance(compiled, bool):
+            raise ValueError(f"compiled must be True, False or None, got {compiled!r}")
         self._store = VectorStore(dim, metric)  # also validates dim and metric
         self._m = int(m)
         self._m_l = level_multiplier(m)
@@ -234,6 +268,9 @@ class HNSWIndex(Index):
         self._seed = seed
         self._rng = np.random.default_rng(seed)
         self._graph = LayeredGraph(self._m)
+        # Only whether, not the module itself: an index must be picklable to reach other processes.
+        self._compiled = _load_compiled(compiled) is not None
+        self._seen = None  # compiled code's visited marks, made when first needed
 
     # --- read-only information -----------------------------------------------------
 
@@ -250,7 +287,8 @@ class HNSWIndex(Index):
 
     @property
     def nbytes(self) -> int:
-        return self._store.nbytes + self._graph.nbytes
+        marks = 0 if self._seen is None else self._seen.marks.nbytes
+        return self._store.nbytes + self._graph.nbytes + marks
 
     @property
     def m(self) -> int:
@@ -263,6 +301,11 @@ class HNSWIndex(Index):
     @property
     def selection(self) -> str:
         return self._selection
+
+    @property
+    def compiled(self) -> bool:
+        """True if the inner loops run as machine code, False if in Python."""
+        return self._compiled
 
     @property
     def graph(self) -> LayeredGraph:
@@ -288,6 +331,7 @@ class HNSWIndex(Index):
         rows = store.add_batch(ids, vectors)  # validates everything first; normalises for cosine
         self._store = store
         self._graph = LayeredGraph(self._m, capacity=max(1, len(rows)))
+        self._seen = None
         self._rng = np.random.default_rng(self._seed)  # the same seed rebuilds the same graph
         self._insert_rows(rows)
 
@@ -309,6 +353,12 @@ class HNSWIndex(Index):
             raise RuntimeError(f"graph node {node} and store row {row} are out of step")
         if entry == EMPTY:
             return  # the first node: nothing to link to yet
+        if self._compiled:
+            _load_compiled(True).insert_node(
+                *self._compiled_state(), node, level, entry, top,
+                self._m, self._ef_construction, self._selection == "heuristic",
+            )  # fmt: skip
+            return
         distances = self._distances_to(self._store.vectors[row])
         ep = np.array([entry])
         for layer in range(top, level, -1):  # above the new node's level: only find a start
@@ -340,6 +390,17 @@ class HNSWIndex(Index):
         X, sq_norms = self._store.vectors, self._store.sq_norms
         pair = store_distances(X[cand], X[cand], sq_norms[cand], self.metric)
         return select_heuristic(cand_d, pair, m)
+
+    def _compiled_state(self) -> tuple:
+        """(space, graph arrays, visited marks): what every hnsw_fast call works on.
+
+        Collected again for each call, because adding vectors can replace any of the arrays.
+        """
+        fast, store = _load_compiled(True), self._store
+        if self._seen is None or len(self._seen.marks) < self._graph.capacity:
+            self._seen = fast.new_seen(self._graph.capacity)
+        space = fast.Space(store.vectors, store.sq_norms, fast.METRIC_CODES[self.metric])
+        return space, self._graph.arrays(), self._seen
 
     def _distances_to(self, query: np.ndarray) -> Callable[[np.ndarray], np.ndarray]:
         """distances(rows): from `query` (raw, or a stored vector) to those rows of the store."""
@@ -378,7 +439,8 @@ class HNSWIndex(Index):
     ) -> tuple[np.ndarray, np.ndarray]:
         """ids (Q, k) and distances (Q, k), best first, padded with -1 / +inf.
 
-        One query at a time: each walks its own path through the graph.
+        One query at a time: each walks its own path through the graph. Compiled code gets the
+        whole batch in one call, which only saves the cost of calling it once per query.
         """
         queries = np.asarray(queries, dtype=np.float32)
         if queries.ndim != 2 or queries.shape[1] != self.dim:
@@ -391,9 +453,22 @@ class HNSWIndex(Index):
         dists = np.full((len(queries), k), np.inf, dtype=np.float32)
         if len(self) == 0 or k == 0:
             return ids, dists
-        row_to_id = self._store.row_to_id
+        row_to_id, ef = self._store.row_to_id, max(int(ef), int(k))
+        if self._compiled:
+            # A copy in one fixed memory layout: Numba compiles again for every new layout.
+            queries = np.array(
+                normalize(queries) if self.metric == "cosine" else queries, order="C"
+            )
+            rows = np.full_like(ids, MISSING_ID)
+            _load_compiled(True).search_rows(
+                *self._compiled_state(), queries, int(k), ef,
+                self._graph.entry_point, self._graph.max_level, rows, dists,
+            )  # fmt: skip
+            found = rows != MISSING_ID
+            ids[found] = row_to_id[rows[found]]
+            return ids, dists
         for i, query in enumerate(queries):
-            rows, d = self._search_rows(query, max(int(ef), int(k)))
+            rows, d = self._search_rows(query, ef)
             ids[i, : len(rows[:k])] = row_to_id[rows[:k]]
             dists[i, : len(rows[:k])] = d[:k]
         return ids, dists

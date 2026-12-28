@@ -649,17 +649,95 @@ The three settings are fixed at different times, so choose them in this order:
   can reach*, not among all of them. Tested on graphs with unreachable nodes
   (`test_ef_search_of_n_is_exact_among_the_reachable_vectors`) and checked on all 18 graphs of E7:
   each neighbour still missing was unreachable.
-- **Which index when, today** (synthetic data, before step 19's speedups):
-  - up to ~10K vectors: brute force, or IVF for single queries on clustered data. HNSW is slower than
-    brute force there;
-  - 100K, clustered: IVF (0.24 ms at recall 1.000) before HNSW (1.80 ms at 0.999);
-  - 100K without structure: brute force for recall above about 0.6. HNSW stops at 0.818.
-- **Why keep M = 16 when M = 32 did better at 100K** (0.989 against 0.957 at ef_search 50, same
-  time)? M = 32 scores up to 32% more vectors per query. That is invisible while Python overhead
-  dominates, but step 19 removes overhead, so the comparison has to be repeated after it, and on
-  real embeddings (step 30). One seed on synthetic data is not enough to change a default.
+- **The times in this section are those of the Python version.** Step 19 makes HNSW about 14x faster
+  at 100K. Recall is unchanged, so the advice on the three settings still holds; which index to use
+  when, and M = 16 against 32, are decided there.
 - *Not chosen:*
   - a full grid of M x ef_construction: 9 builds per dataset instead of 5, for combinations that
     matter less than each setting alone;
   - setting ef_search automatically from a target recall: it needs ground truth for sample queries.
     Possible later with the evaluation harness.
+
+## Making HNSW fast (step 19)
+
+`vectorforge/indexes/hnsw_fast.py` holds HNSW's inner loops compiled to machine code with Numba.
+`HNSWIndex(..., compiled=None)` uses them when Numba is installed, `True` requires them, `False` runs
+the Python version. Measured in E8 (`benchmarks/bench_hnsw_fast.py`).
+
+**Before and after** (clustered data, 128-D, M = 16, ef_construction = 100, ef_search = 50, one
+thread; same recall in both versions):
+
+| N | recall@10 | build, Python | compiled | | QPS, Python | compiled | | batched QPS, Python | compiled | |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1K | 1.000 | 1.52 s | 0.035 s | 43x | 1,203 | 36,201 | 30x | 1,219 | 67,450 | 55x |
+| 10K | 1.000 | 19.1 s | 0.47 s | 41x | 1,230 | 36,116 | 29x | 1,248 | 69,443 | 56x |
+| 100K | 0.957 | 206 s | 8.1 s | 25x | 929 | 13,235 | 14x | 942 | 16,256 | 17x |
+
+- **Profile first.** On clustered 10K a query scored 316 vectors in 54 NumPy calls, about six at a
+  time, and only ~6% of its time was spent multiplying. A distance call costs about 12 µs to start and
+  0.05 µs per vector. So the time went into starting calls, not into arithmetic.
+- **Why not vectorise more?** The neighbours of one node were already scored in one call. Larger
+  batches are impossible: the walk must see these distances before it knows which node comes next. The
+  fixed cost itself had to go, and that means compiled loops.
+- **Numba is used only as a compiler.** It translates our own Python functions into machine code at
+  their first call (just-in-time, JIT) and keeps the result on disk. It contains no index and no
+  search. It is optional: `pip install "vectorforge[fast]"`. Without it the same algorithm runs in
+  Python. The first call after installing waited 9 s for the compiler; later runs load the result in
+  about 0.1 s.
+- **The Python version stays, as the reference.** It is easier to read and explain, and the tests run
+  against both. `tests/test_hnsw_fast.py` also compares the two graphs list by list.
+
+**What changed inside, and what did not.** The compiled code makes the same comparisons on (distance,
+node), in the same insertion order:
+
+- **One sorted array instead of two heaps.** It holds the best ef nodes, nearest first, each marked
+  expanded or not. Each turn expands the nearest unexpanded node; the walk ends when there is none.
+  These are the heaps' choices: a node pushed off the end is farther than the worst result, and
+  `search_layer` stops when it meets such a node. Placing a node costs O(ef) instead of O(log ef), but
+  sliding a few numbers along is so cheap that it is faster at every ef tested (10 to 400).
+- **Visited marks instead of a set.** `marks[node]` holds the number of the last walk that saw the
+  node, so a new walk only takes the next number and clears nothing: O(1) to start, 4 bytes per node.
+  Two walks must never share one set of marks at the same time; step 23 needs one per thread.
+- **SIMD distances.** SIMD instructions add several products at once, which changes the order of the
+  sum. Float addition depends on the order in its last digit, so the compiler does this only with
+  permission (fastmath `reassoc`): 18 ns per distance instead of 90-116 ns. The flags that assume there
+  is never an inf or a NaN stay off.
+- **Lazy distances in the heuristic.** The Python version computes all C x C distances between the
+  candidates in one call. The compiled one computes a distance when the rule asks for it and stops at
+  the first link that is too close.
+
+**Is it the same graph?** Yes, except where two candidates are almost equally far and the last digit
+decides. On clustered data no list holds other links at 1K or 10K, and 26 of 106,663 do at 100K; 1 of
+6,000 searches there returned other ids. Given the same version, data, order and seed, a build is still
+repeatable. Python and compiled builds are not promised to be bit-identical.
+
+**A compiler bug to know about.** With Numba 0.68 on Python 3.14, a list comprehension inside
+`_link_back` made the compiled function lose its writes to the graph, without an error: every link back
+was missing. Ten existing tests failed, which is how it was found. The smallest failing case writes to
+an array unpacked from another compiled function's tuple and has a comprehension in the same function.
+Numba's clean-up of code it believes unused is the likely cause, not a proven one. So `hnsw_fast.py` uses
+plain loops only, and a test refuses comprehensions in that file.
+
+**Which index when** (synthetic data, one thread):
+
+- up to ~10K vectors: brute force. It is exact, needs no build and takes under 0.2 ms. HNSW is 4-9x
+  faster on clustered data if that matters;
+- 100K, clustered: HNSW. 0.076 ms at recall 0.957 and 0.111 ms at 0.992, against IVF's 0.24 ms and brute
+  force's 2.7 ms. Take IVF for recall close to 1.000, where the two are about equal, or when build time
+  or memory counts: IVF 256/4 builds in 2.5 s instead of 8.1 s and takes 65.8 MB instead of 79.3 MB;
+- 100K without structure: brute force for batches or for recall of 0.95 and above. For single queries at
+  recall 0.94, HNSW with M = 32 and ef_search 400 is 2.1x faster.
+
+**M stays 16.** M = 32 still gives more recall in the same time on clustered 100K (0.989 against 0.967 in
+0.086 ms), because raising ef_search instead expands many more nodes whose neighbours are mostly known
+already (E8, Result 4). But M = 16 has the fastest setting for recall 0.95 and 0.99 at every clustered
+size, with 14% less memory, and this is one seed of synthetic data. Step 30 repeats the comparison on
+real embeddings.
+
+- *Not chosen:*
+  - only trimming the Python code: the start of each NumPy call would remain;
+  - C++ or Cython: as fast, but a build step for everyone who installs the project, and a second
+    language to explain;
+  - hnswlib or another library: forbidden, and the point is to write it ourselves;
+  - Numba's `parallel=True`: threads are step 23, and mixing them in here would hide what compiling
+    alone brings.

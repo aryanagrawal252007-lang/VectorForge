@@ -132,7 +132,8 @@ def pin(cores):
 def build(job):
     """Build one graph; return it with its build time in seconds."""
     n, (kind, m, ef_construction) = job
-    index = HNSWIndex(DIM, m=m, ef_construction=ef_construction, seed=SEED)
+    # E7 measured the Python version; the compiled one (step 19) is measured in bench_hnsw_fast.
+    index = HNSWIndex(DIM, m=m, ef_construction=ef_construction, seed=SEED, compiled=False)
     return index, build_index(index, dataset(kind, n))
 
 
