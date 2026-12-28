@@ -48,11 +48,14 @@ class IVFIndex(Index):
     lower row exactly as in FlatIndex) and scores them in one BLAS call.
 
     `add` puts new vectors into the existing cells without retraining: fine while new data
-    looks like the training data; call `build` again when it does not.
+    looks like the training data; call `build` again when it does not. `delete` takes vectors out
+    of the lists, so no search sees them. The cells keep their centroids, but a search skips the
+    empty ones: near a deleted group they would use up its nprobe (EXPERIMENTS.md, E10).
 
     Complexity (N vectors, D dimensions, nlist cells, nprobe probed, m training points):
         build               k-means O(iterations x m x nlist x D) + O(N x nlist x D) assignment
         add of B            O(B x nlist x D) + O(N log N) to rebuild the lists
+        delete of B         O(N log N) to rebuild the lists; compact O(ND)
         search              O(nlist x D) to rank cells + O(nprobe x N / nlist x D) to scan them
                             + top-k: ~N / nlist x nprobe distances instead of N
         memory              the store + 16 B per vector (cell label, sorted row) + nlist x D x 4 B
@@ -80,9 +83,10 @@ class IVFIndex(Index):
         self._seed = seed
         self._centroids: np.ndarray | None = None  # (nlist, D), prepared like the store
         self._c_sq_norms = np.empty(0, dtype=np.float32)  # ||c||^2 of every centroid
-        self._labels = np.empty(0, dtype=np.int64)  # (N,) cell of every row
-        self._order = np.empty(0, dtype=np.int64)  # (N,) rows sorted by cell
+        self._labels = np.empty(0, dtype=np.int64)  # (N,) cell of every row, -1 if it is dead
+        self._order = np.empty(0, dtype=np.int64)  # (live rows,) sorted by cell
         self._offsets = np.zeros(1, dtype=np.int64)  # (nlist + 1,) where each cell starts
+        self._empty = np.empty(0, dtype=np.int64)  # the cells without vectors
 
     # --- read-only information -----------------------------------------------------
 
@@ -188,14 +192,33 @@ class IVFIndex(Index):
 
         Stable sort: inside a cell, rows stay in ascending order. Example: labels [1, 0, 1, 0]
         give order [1, 3, 0, 2] and offsets [0, 2, 4] (cell 0 = rows 1, 3; cell 1 = rows 0, 2).
+        Dead rows (label -1) are in no list.
         """
-        counts = np.bincount(labels, minlength=len(self._centroids))
+        live = np.flatnonzero(labels >= 0)
+        counts = np.bincount(labels[live], minlength=len(self._centroids))
         self._labels = labels
-        self._order = np.argsort(labels, kind="stable")
+        self._order = live[np.argsort(labels[live], kind="stable")]
         self._offsets = np.concatenate([[0], np.cumsum(counts)])
+        self._empty = np.flatnonzero(counts == 0)
 
-    def delete(self, ids: ArrayLike) -> None:
-        raise NotImplementedError("deleting vectors comes in step 21 (tombstones + compact)")
+    # --- deleting (see Index.delete and Index.compact) ------------------------------------
+
+    @property
+    def dead_fraction(self) -> float:
+        return self._store.dead_fraction
+
+    def delete(self, ids: ArrayLike, *, auto_compact: bool = True) -> None:
+        rows = self._store.delete(ids)
+        if len(rows):
+            labels = self._labels.copy()
+            labels[rows] = -1
+            self._set_lists(labels)
+        if auto_compact:
+            self._compact_if_needed()
+
+    def compact(self) -> None:
+        if len(self._store.dead_rows):
+            self._set_lists(self._labels[self._store.compact()])
 
     # --- saving and loading (see Index.save and Index.load) ------------------------------
 
@@ -224,14 +247,16 @@ class IVFIndex(Index):
         with rebuilding(path):
             index = cls(header["dim"], header["metric"], **header["params"])
             index._store = VectorStore.from_saved(header, arrays)
-            n = len(index)
+            n = index._store.n_rows
             if n or "centroids" in arrays:  # otherwise it was saved before it was trained
                 nlist = len(arrays["centroids"])
                 centroids = check_array(arrays, "centroids", np.float32, (nlist, index.dim))
                 norms = check_array(arrays, "centroid_sq_norms", np.float32, (nlist,))
                 labels = check_array(arrays, "labels", np.int64, (n,))
-                if nlist < 1 or (n and not 0 <= labels.min() <= labels.max() < nlist):
+                if nlist < 1 or (n and not -1 <= labels.min() <= labels.max() < nlist):
                     raise ValueError(f"labels has a cell that does not exist ({nlist} cells)")
+                if not np.array_equal(labels < 0, index._store.row_to_id < 0):
+                    raise ValueError("labels and ids do not agree on which rows are deleted")
                 index._centroids, index._c_sq_norms = centroids, norms
                 index._set_lists(labels)
         return index
@@ -279,7 +304,8 @@ class IVFIndex(Index):
     def probe(self, queries: ArrayLike, nprobe: int | None = None) -> np.ndarray:
         """(Q, min(nprobe, nlist)) int64: the cells each query scans, nearest centroid first.
 
-        Exactly the cells `search_batch` scans. With nprobe = nlist it ranks every cell, which
+        Exactly the cells `search_batch` scans. Empty cells come after all the others, so that
+        nprobe counts cells that hold vectors. With nprobe = nlist it ranks every cell, which
         tells, for every nprobe at once, whether a given vector's cell would be scanned.
         """
         self._trained_centroids()
@@ -302,6 +328,8 @@ class IVFIndex(Index):
             d = store_distances(
                 queries[start : start + chunk], self._centroids, self._c_sq_norms, self.metric
             )
+            if len(self._empty):
+                d[:, self._empty] = np.inf  # ranked last: a probe there finds nothing
             parts.append(topk(d, min(nprobe, nlist))[0])
         return np.concatenate(parts)
 

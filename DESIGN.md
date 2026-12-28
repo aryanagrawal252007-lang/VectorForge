@@ -202,9 +202,8 @@ ascending; (N,) -> (k',), (Q, N) -> (Q, k'), k' = min(k, N).
 
 - **One abstract interface.** Benchmarks, tests and the engine only use `Index`, so swapping
   FlatIndex for an approximate index is one line. An abstract base class (ABC) makes Python refuse
-  to create an index that forgot a method. `delete` (step 21) and `save`/`load` (step 20) are
-  declared now so the interface does not change later; until then they raise
-  `NotImplementedError` naming the step. *Not chosen:* duck typing with no base class (nothing catches a missing method).
+  to create an index that forgot a method. `delete` (step 21) and `save`/`load` (step 20) were
+  declared from the start, so that the interface would not change later. *Not chosen:* duck typing with no base class (nothing catches a missing method).
 - **Brute force = steps 5-8 in a row**: distances to all N vectors (one BLAS call), `topk`, then
   `row_to_id`. Exact, so recall is 1.0: the ground truth for every approximate index.
   O(ND) per query, which is exactly the cost approximate indexes try to avoid.
@@ -612,7 +611,8 @@ top-10 neighbour of any of the 1,000 queries, so recall@10 does not show the pro
 selection misses nodes too: 39, 14 and 102 on layer 0 of the three 10K datasets.
 
 **Not fixed in this step.** Possible repairs: refuse to drop a node's last incoming link, or link
-unreachable nodes again after a build. Step 21 needs neighbour repair for deletes anyway.
+unreachable nodes again after a build. Step 21 repairs lists after deletes, but does not look for
+unreachable nodes either.
 `graph.reachable(0)` finds the affected nodes today. The reachability test passes on its data,
 which was fixed before the first run; it is a regression check, not a proof.
 
@@ -840,3 +840,75 @@ is now caught.
     and not available from Python directly;
   - data in numbered sub-folders and a small file naming the current one: a single rename, but an index
     would no longer be a plain folder that can be read and copied by hand.
+
+## Deleting and compacting (step 21)
+
+`index.delete(ids)` and `index.compact()` for all three indexes, `VectorForge.delete` and
+`VectorForge.compact`. Measured in E10 (`benchmarks/bench_delete.py`).
+
+> **A deleted vector is not erased at once.** `delete` hides it from every search, but its numbers stay in
+> memory, and in every file saved afterwards, until `compact()`. That runs by itself only when more than 20%
+> of the rows are dead. To erase data for certain (a user asks for it, say): `delete`, `compact`, `save`.
+> Copies saved earlier are other files and keep it. A test checks both halves of this.
+
+**Tombstones.** All vectors are rows of one matrix, and IVF's lists and HNSW's graph are made of row numbers.
+Closing the gap after every delete would move up to N rows and change those numbers. So a row stays, and
+only its mark changes: **-1 means dead** in every array, as an id (which is already "no result"), as an
+IVF cell and as an HNSW level.
+
+- An unknown id raises an error and nothing is deleted, as with `add`. A deleted id can be used again; the
+  new vector gets a new row. There is no `update`: delete, then insert.
+- **Brute force** still scores dead rows, since skipping them would break up the one matrix multiply, and
+  sets their distance to +inf. If too few live rows are left, a dead row's id and distance are exactly the
+  usual padding.
+- **IVF** takes dead rows out of its lists, so searches never touch them. Cells keep their centroids, but a
+  search ranks **empty cells last**. Otherwise a query near a deleted group spends its nprobe on cells without
+  vectors: with 40 of 100 clusters deleted, recall was 0.836 and some queries got fewer than 10 results. Now
+  it is 0.971 (a rebuild: 0.953). *Not chosen:* removing empty centroids, because the cell may fill up again.
+- **HNSW** takes dead nodes out of the graph and repairs it.
+
+**HNSW repair.** Nodes are also the roads: in A -> B -> C, deleting B leaves C out of reach. For every list
+that loses a link:
+
+1. keep its live links, and fill the free places from the lists of the nodes it lost, nearest first, by the
+   same heuristic rule as in a build;
+2. every node in the repaired list links back if it has a free place, as after an insertion;
+3. if the entry point died, the live node on the highest layer takes over (the lowest id on a tie).
+
+How the rule was chosen, on clustered 100K (recall@10, seed 0, from a test before the code was written):
+
+| after deleting at random | 10% | 40% |
+|---|---:|---:|
+| only drop the links to dead nodes | 0.949 | 0.855 |
+| choose every affected list again from scratch | 0.943 | 0.958 |
+| keep the live links and fill the gaps | 0.959 | 0.968 |
+
+Choosing the whole list again is worse because the heuristic also drops good links that had been added as
+links back. Step 2 was then tested on four seeds before it became the default, and again in E10: it was
+better in all 16 comparisons, by 0.5 to 3.4 points of recall.
+
+Against a rebuild (E10, 100K): equal within a point after random deletes of up to 40%. After deleting whole
+clusters HNSW is weak for queries whose own cluster is gone (recall 0.44), and a rebuild hardly helps (0.51):
+their neighbours are spread over several far clusters. A larger `ef_search` does help.
+
+- **Why not keep dead nodes as roads and filter them from the results?** With random deletes that works. But
+  a query near a deleted group finds almost only dead nodes, and its ef_search places are used up.
+- **Cost.** Links are one-way, so finding who points to a dead node means reading every list: O(N x M) per
+  call, for one id or for thousands. Delete in batches: at 100K one id takes 9 ms and 10,000 take 0.68 s,
+  which is 0.07 ms each. *Not chosen:* storing the incoming links too, which makes every insertion and the
+  memory pay for deletes.
+- Repair does not look for nodes that no link leads to. Plain insertion leaves some too (E6). Deleting did not
+  add any in E10: 178 of 100,000 before, 148 after deleting 10% at random, 91 after 40%.
+
+**Compaction** copies the live rows together and renumbers IVF's cells and HNSW's links. Nothing is searched or
+trained again, and results stay the same. `delete` does it by itself above 20% dead rows: copying the 80% that
+is left, after at least 20% was deleted, is at most 4 row copies per delete, O(D) amortised. Both copies
+exist for a moment. HNSW at 100K takes about 25 ms, against 9 s for a build. Queries get faster only for brute
+force (E10: 40% less time with 40% deleted), since the other two never visit dead rows. *Not chosen:* reusing dead
+rows for new vectors, which saves the copying, but an HNSW node's level and lists belong to its row, and rows
+would no longer be in insertion order.
+
+**Saved files** can hold tombstones, so the format is now **version 2**: `count` is the number of live vectors
+and the new `rows` the number of rows. Version 1 files still load, because everything in them means the same.
+Version 1 code refuses version 2 files instead of showing deleted vectors. Loading also checks that ids, cells
+and levels agree on which rows are dead and that no link leads to a dead node.

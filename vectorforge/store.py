@@ -10,12 +10,31 @@ from numpy.typing import ArrayLike
 from vectorforge.metrics import METRICS, normalize, squared_norms
 from vectorforge.persistence import check_array
 
+TOMBSTONE = -1  # the id of a deleted row; users cannot take it, because -1 means "no result"
+
 
 def _resized(old: np.ndarray, capacity: int, size: int) -> np.ndarray:
     """New array with room for `capacity` rows, holding a copy of the first `size` rows."""
     new = np.empty((capacity, *old.shape[1:]), dtype=old.dtype)
     new[:size] = old[:size]
     return new
+
+
+def _check_ids(ids: ArrayLike) -> np.ndarray:
+    """The ids as int64, after checking that they are integers, not negative and all different."""
+    ids = np.asarray(ids)
+    if ids.ndim != 1:
+        raise ValueError(f"ids must be a 1-D list, got shape {ids.shape}")
+    if ids.size == 0:
+        ids = ids.astype(np.int64)  # an empty list has no integer type of its own
+    if ids.dtype.kind not in "iu":  # i = signed int, u = unsigned int
+        raise ValueError(f"ids must be integers, got dtype {ids.dtype}")
+    ids = ids.astype(np.int64, copy=False)
+    if (ids < 0).any():
+        raise ValueError("ids must be non-negative (-1 is reserved for 'no result')")
+    if len(np.unique(ids)) != len(ids):
+        raise ValueError("the same id appears more than once in this batch")
+    return ids
 
 
 def _read_only(view: np.ndarray) -> np.ndarray:
@@ -39,12 +58,19 @@ class VectorStore:
     connect them (`id_to_row` dict, `row_to_id` int64 array), so rows can move later
     (deletes and compaction) without changing anyone's ids. -1 is reserved for "no result".
 
+    Deleting leaves a tombstone: the row stays where it is and its id becomes -1. Closing the
+    gap at once would move every later row, and with them the row numbers that IVF lists and
+    HNSW graphs are made of. `compact` closes all gaps together. So `vectors`, `sq_norms` and
+    `row_to_id` can hold dead rows, and whoever searches them has to leave those out.
+
     Per metric: "cosine" stores vectors normalised to length 1 (cosine search becomes a dot
     product); every metric stores ||x||^2 per row so L2 search can skip computing it.
 
     Complexity:
         add                O(D) amortised; O(ND) on the occasional resize
         add_batch of B     O(BD) amortised
+        delete of B        O(B + tombstones)
+        compact            O(ND)
         row_of, `in`       O(1) on average (hash table)
         memory             capacity x D x 4 B (up to 2x the rows actually stored)
                            + 12 B per row (int64 id, float32 norm)
@@ -60,12 +86,13 @@ class VectorStore:
             raise ValueError(f"initial_capacity must be at least 1, got {initial_capacity}")
         self._dim = int(dim)
         self._metric = metric
-        self._size = 0  # rows in use; rows [size:capacity] are spare room
+        self._size = 0  # rows in use, dead ones too; rows [size:capacity] are spare room
         # np.empty does not fill the memory: only rows [:size] are ever read.
         self._data = np.empty((initial_capacity, self._dim), dtype=np.float32)
         self._sq_norms = np.empty(initial_capacity, dtype=np.float32)
         self._row_to_id = np.empty(initial_capacity, dtype=np.int64)
-        self._id_to_row: dict[int, int] = {}
+        self._id_to_row: dict[int, int] = {}  # live vectors only
+        self._dead_rows = np.empty(0, dtype=np.int64)
 
     # --- read-only information -----------------------------------------------------
 
@@ -96,8 +123,24 @@ class VectorStore:
 
     @property
     def row_to_id(self) -> np.ndarray:
-        """User id of every row, (N,) int64: `row_to_id[rows]` turns search results into ids."""
+        """User id of every row, (N,) int64: `row_to_id[rows]` turns search results into ids.
+        -1 marks a dead row."""
         return _read_only(self._row_to_id[: self._size])
+
+    @property
+    def n_rows(self) -> int:
+        """Rows in use, live and dead. `len(store)` counts the live ones only."""
+        return self._size
+
+    @property
+    def dead_rows(self) -> np.ndarray:
+        """The rows whose vector was deleted, in the order of deletion."""
+        return _read_only(self._dead_rows[:])
+
+    @property
+    def dead_fraction(self) -> float:
+        """Share of the rows that are dead (0 for an empty store)."""
+        return len(self._dead_rows) / self._size if self._size else 0.0
 
     @property
     def nbytes(self) -> int:
@@ -110,7 +153,8 @@ class VectorStore:
         return arrays + sys.getsizeof(self._id_to_row) + 64 * len(self._id_to_row)
 
     def __len__(self) -> int:
-        return self._size
+        """Number of live vectors."""
+        return len(self._id_to_row)
 
     def __contains__(self, vector_id: object) -> bool:
         return vector_id in self._id_to_row
@@ -118,7 +162,7 @@ class VectorStore:
     def __repr__(self) -> str:
         return (
             f"VectorStore(dim={self._dim}, metric={self._metric!r}, "
-            f"size={self._size}, capacity={self.capacity})"
+            f"size={len(self)}, capacity={self.capacity})"
         )
 
     # --- inserting -------------------------------------------------------------------
@@ -133,17 +177,9 @@ class VectorStore:
         if vectors.ndim != 2 or vectors.shape[1] != self._dim:
             raise ValueError(f"vectors must have shape (B, {self._dim}), got {vectors.shape}")
         ids = np.asarray(ids)
-        if ids.size == 0:
-            ids = ids.astype(np.int64)  # an empty list has no integer type of its own
         if ids.ndim != 1 or len(ids) != len(vectors):
             raise ValueError(f"need one id per vector: ids {ids.shape}, vectors {vectors.shape}")
-        if ids.dtype.kind not in "iu":  # i = signed int, u = unsigned int
-            raise ValueError(f"ids must be integers, got dtype {ids.dtype}")
-        ids = ids.astype(np.int64, copy=False)
-        if (ids < 0).any():
-            raise ValueError("ids must be non-negative (-1 is reserved for 'no result')")
-        if len(np.unique(ids)) != len(ids):
-            raise ValueError("the same id appears more than once in this batch")
+        ids = _check_ids(ids)
         taken = [i for i in ids.tolist() if i in self._id_to_row]
         if taken:
             raise ValueError(f"ids already in the store: {taken[:5]}")
@@ -184,14 +220,50 @@ class VectorStore:
         self._sq_norms = _resized(self._sq_norms, new_capacity, self._size)
         self._row_to_id = _resized(self._row_to_id, new_capacity, self._size)
 
+    # --- deleting ------------------------------------------------------------------------
+
+    def delete(self, ids: ArrayLike) -> np.ndarray:
+        """Delete the vectors with these ids; return the rows they were in.
+
+        All-or-nothing, like add_batch: an unknown id raises ValueError and nothing is deleted.
+        The rows become tombstones: only their ids are overwritten. The numbers of a deleted
+        vector stay in memory, and in every file saved from here, until `compact`. A deleted id
+        is free again; adding it uses a new row.
+        """
+        ids = _check_ids(ids).tolist()
+        unknown = [i for i in ids if i not in self._id_to_row]
+        if unknown:
+            raise ValueError(f"ids not in the store: {unknown[:5]}")
+        rows = np.array([self._id_to_row.pop(i) for i in ids], dtype=np.int64)
+        self._row_to_id[rows] = TOMBSTONE
+        self._dead_rows = np.concatenate([self._dead_rows, rows])
+        return rows
+
+    def compact(self) -> np.ndarray:
+        """Move the live rows together, in the same order, into new arrays without spare room.
+
+        Returns the old numbers of the rows kept: what is now row i was row kept[i]. Whoever
+        stores row numbers must translate them. Example: ids [10, -1, 12, 13] become
+        [10, 12, 13] and kept is [0, 2, 3]. O(ND), and both copies exist for a moment.
+        """
+        kept = np.flatnonzero(self.row_to_id != TOMBSTONE)
+        self._data = self._data[kept]
+        self._sq_norms = self._sq_norms[kept]
+        self._row_to_id = self._row_to_id[kept]
+        self._id_to_row = {vector_id: row for row, vector_id in enumerate(self._row_to_id.tolist())}
+        self._size = len(kept)
+        self._dead_rows = np.empty(0, dtype=np.int64)
+        return kept
+
     # --- saving and loading ------------------------------------------------------------
 
     def saved_header(self) -> dict[str, Any]:
-        """What a saved index's header says about its store."""
-        return {"dim": self._dim, "metric": self._metric, "count": self._size}
+        """What a saved index's header says about its store: `count` live vectors in `rows`
+        rows. Version 1 of the format had no tombstones and no `rows`."""
+        return {"dim": self._dim, "metric": self._metric, "count": len(self), "rows": self._size}
 
     def saved_arrays(self) -> dict[str, np.ndarray]:
-        """The arrays to save, by file name: only the rows in use, as views.
+        """The arrays to save, by file name: only the rows in use, dead ones too, as views.
 
         The norms could be computed again, but that means reading every vector, which is what
         a memory-mapped load avoids. The id -> row dict is made again from the ids.
@@ -205,24 +277,27 @@ class VectorStore:
         The vectors are used exactly as saved. For cosine they were normalised when they were
         inserted; doing it again would change last digits, and with them the results. They are
         not even looked at (no NaN check), because that would read a mapped file in full.
-        Checked: types, shapes, and that the ids are unique and not negative. Raises ValueError
-        or KeyError. O(N), for the dict; no array is copied.
+        Checked: types, shapes, that the ids are unique, and the number of tombstones. Raises
+        ValueError or KeyError. O(N), for the dict; no array is copied.
 
         There is no spare room (capacity = N), so the first add moves everything to new arrays
         in memory, twice as big: all the vectors of a memory-mapped file too.
         """
         store = cls(header["dim"], header["metric"], initial_capacity=1)
-        n = header["count"]
+        n = header.get("rows", header["count"])
         store._data = check_array(arrays, "vectors", np.float32, (n, store.dim))
         store._sq_norms = check_array(arrays, "sq_norms", np.float32, (n,))
         store._row_to_id = check_array(arrays, "ids", np.int64, (n,))
-        ids = store._row_to_id.tolist()
-        store._id_to_row = {vector_id: row for row, vector_id in enumerate(ids)}
-        if len(store._id_to_row) != len(ids):
-            raise ValueError("ids.npy holds the same id more than once")
-        if ids and min(ids) < 0:
-            raise ValueError("ids.npy holds a negative id")
+        ids = store._row_to_id
         store._size = len(ids)
+        store._dead_rows = np.flatnonzero(ids == TOMBSTONE)
+        store._id_to_row = {i: row for row, i in enumerate(ids.tolist()) if i != TOMBSTONE}
+        if len(ids) and ids.min() < TOMBSTONE:
+            raise ValueError("ids.npy holds a negative id")
+        if len(store) + len(store._dead_rows) != len(ids):
+            raise ValueError("ids.npy holds the same id more than once")
+        if len(store) != header["count"]:
+            raise ValueError(f"ids.npy holds {len(store)} live ids, expected {header['count']}")
         return store
 
     # --- looking up ------------------------------------------------------------------

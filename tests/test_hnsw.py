@@ -605,12 +605,6 @@ def test_bad_search_arguments_are_refused():
         index.ef_search = 0
 
 
-def test_delete_comes_later():
-    index = HNSWIndex(4)
-    with pytest.raises(NotImplementedError):
-        index.delete([0])
-
-
 # --- the pieces of an insertion, tested directly -------------------------------------------
 
 

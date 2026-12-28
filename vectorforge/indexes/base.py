@@ -8,6 +8,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 MISSING_ID = -1  # pads results when fewer than k neighbours exist (reserved by VectorStore)
+COMPACT_ABOVE = 0.2  # share of dead rows above which `delete` compacts by itself
 
 
 def pad_results(ids: np.ndarray, dists: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
@@ -65,8 +66,29 @@ class Index(ABC):
         """Insert more vectors without rebuilding."""
 
     @abstractmethod
-    def delete(self, ids: ArrayLike) -> None:
-        """Remove vectors by id (step 21)."""
+    def delete(self, ids: ArrayLike, *, auto_compact: bool = True) -> None:
+        """Remove vectors by id: from now on no search returns them, and their ids are free.
+
+        All-or-nothing: an unknown id raises ValueError and nothing is deleted. The rows stay as
+        tombstones, so the numbers of a deleted vector remain in memory and in saved files until
+        `compact`. That runs by itself once more than 20% of the rows are dead (COMPACT_ABOVE),
+        unless auto_compact is False. Copying the other 80% then costs at most 4 row copies per
+        deleted row, so compacting is O(D) amortised per delete.
+        """
+
+    @abstractmethod
+    def compact(self) -> None:
+        """Remove the rows of deleted vectors for good and free their memory. Searches give the
+        same results before and after. Does nothing if no vector was deleted."""
+
+    @property
+    @abstractmethod
+    def dead_fraction(self) -> float:
+        """Share of the rows that belong to deleted vectors."""
+
+    def _compact_if_needed(self) -> None:
+        if self.dead_fraction > COMPACT_ABOVE:
+            self.compact()
 
     @abstractmethod
     def search(self, query: ArrayLike, k: int) -> tuple[np.ndarray, np.ndarray]:
@@ -105,4 +127,4 @@ class Index(ABC):
 
     @abstractmethod
     def __len__(self) -> int:
-        """Number of vectors stored."""
+        """Number of vectors stored, without the deleted ones."""

@@ -305,9 +305,7 @@ def test_bad_build_and_search_input():
         index.cell_ids(2)
 
 
-def test_is_an_index_and_later_features_say_when():
+def test_is_an_index():
     index = border_index()
     assert isinstance(index, Index)
     assert (index.dim, index.metric) == (2, "l2")
-    with pytest.raises(NotImplementedError, match="step 21"):
-        index.delete([1])

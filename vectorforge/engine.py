@@ -96,6 +96,18 @@ class VectorForge:
             ids, vectors = ids[None], vectors[None, :]
         self._index.add(ids, vectors)
 
+    def delete(self, ids: ArrayLike) -> None:
+        """Delete one id or many. Index.delete explains what happens to the vectors.
+
+        An unknown id raises ValueError and nothing is deleted. To change a vector, delete its
+        id and insert it again.
+        """
+        self._index.delete(np.atleast_1d(np.asarray(ids)))
+
+    def compact(self) -> None:
+        """Remove deleted vectors from memory for good (delete does this by itself at times)."""
+        self._index.compact()
+
     def search(self, query: ArrayLike, k: int = 10) -> list[Hit]:
         """The k stored vectors nearest to `query` (D,), best first.
 

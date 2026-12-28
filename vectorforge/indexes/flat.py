@@ -30,6 +30,7 @@ class FlatIndex(Index):
         build, add          O(ND)
         search              O(ND) for distances (one BLAS call) + O(N + k log k) for top-k
         search_batch of Q   O(QND), in chunks of queries so working memory stays ~256 MiB
+        delete of B         O(B + tombstones); N above counts dead rows too, until compact, O(ND)
         memory              the store: N x D x 4 B + 12 B per vector + ~100 B per id (dict)
     """
 
@@ -62,8 +63,20 @@ class FlatIndex(Index):
     def add(self, ids: ArrayLike, vectors: ArrayLike) -> None:
         self._store.add_batch(ids, vectors)
 
-    def delete(self, ids: ArrayLike) -> None:
-        raise NotImplementedError("deleting vectors comes in step 21 (tombstones + compact)")
+    # --- deleting (see Index.delete and Index.compact) ------------------------------------
+
+    @property
+    def dead_fraction(self) -> float:
+        return self._store.dead_fraction
+
+    def delete(self, ids: ArrayLike, *, auto_compact: bool = True) -> None:
+        self._store.delete(ids)
+        if auto_compact:
+            self._compact_if_needed()
+
+    def compact(self) -> None:
+        if len(self._store.dead_rows):
+            self._store.compact()
 
     # --- saving and loading (see Index.save and Index.load) ------------------------------
 
@@ -102,15 +115,19 @@ class FlatIndex(Index):
         queries = np.asarray(queries, dtype=np.float32)
         if queries.ndim != 2:
             raise ValueError(f"queries must have shape (Q, D), got {queries.shape}")
-        n = len(self._store)
+        n = self._store.n_rows
         if chunk_size is None:
             chunk_size = max(1, _CHUNK_BYTES // (_BYTES_PER_SCORE * max(n, 1)))
         ids_parts, dist_parts = [], []
         # max(Q, 1): with zero queries the loop still runs once (on an empty chunk), so the
         # result has the right (0, k) shape and a bad k is still rejected by topk.
-        X, sq_norms = self._store.vectors, self._store.sq_norms
+        X, sq_norms, dead = self._store.vectors, self._store.sq_norms, self._store.dead_rows
         for start in range(0, max(len(queries), 1), chunk_size):
             dists = store_distances(queries[start : start + chunk_size], X, sq_norms, self.metric)
+            # Dead rows are scored with the rest, because skipping them would break up the one
+            # matrix multiply. At +inf they lose to every live row, and if there are too few of
+            # those, a dead row's id (-1) and distance (+inf) are exactly the usual padding.
+            dists[:, dead] = np.inf
             rows, best = topk(dists, k)
             ids_parts.append(self._store.row_to_id[rows])  # rows -> the user's ids
             dist_parts.append(best)

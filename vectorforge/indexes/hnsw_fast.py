@@ -265,6 +265,96 @@ def insert_node(
         entry = cand  # all candidates start the walk one layer down
 
 
+# --- deleting ----------------------------------------------------------------------------
+
+
+@njit(cache=True)
+def unlink(
+    space: Space, graph: GraphArrays, seen: Seen, dead: np.ndarray, heuristic: bool, link_back: bool
+) -> None:
+    """HNSWIndex._unlink, compiled: repair every list that has a link to a dead node.
+
+    One pass over all lists finds and fills them. Only then do their nodes link back, because
+    filling reads the lists of dead nodes, which nobody links back to, and the node's own list.
+    The dead nodes keep their lists; LayeredGraph.remove_nodes drops them afterwards.
+    """
+    repaired, n = np.empty((len(dead) + len(graph.upper), 2), dtype=np.int64), 0  # node, layer
+    for node in range(len(dead)):
+        if dead[node]:
+            continue
+        for layer in range(graph.levels[node] + 1):
+            links, counts, row = _slot(graph, node, layer)
+            hit = False  # checked here, because most lists have none and a call costs more
+            for i in range(counts[row]):
+                hit |= dead[links[row, i]]
+            if hit:
+                _fill_gaps(space, graph, seen, node, layer, dead, heuristic)
+                repaired[n, 0], repaired[n, 1] = node, layer
+                n += 1
+    if not link_back:
+        return
+    for j in range(n):
+        node, layer = repaired[j, 0], repaired[j, 1]
+        links, counts, row = _slot(graph, node, layer)
+        for i in range(counts[row]):
+            _link_if_free(graph, links[row, i], node, layer)
+
+
+@njit(cache=True)
+def _fill_gaps(
+    space: Space, graph: GraphArrays, seen: Seen,
+    node: int, layer: int, dead: np.ndarray, heuristic: bool,
+) -> None:  # fmt: skip
+    """HNSWIndex._fill_gaps, compiled, for a list with at least one link to a dead node."""
+    links, counts, row = _slot(graph, node, layer)
+    limit = links.shape[1]
+    walk = _next_walk(seen)  # marks the nodes that are no candidates, or are one already
+    seen.marks[node] = walk
+    kept, n = np.empty(limit, dtype=np.int64), 0
+    for i in range(counts[row]):
+        e = links[row, i]
+        seen.marks[e] = walk
+        if not dead[e]:
+            kept[n] = e
+            n += 1
+    cand, c = np.empty((counts[row] - n) * limit, dtype=np.int64), 0
+    for i in range(counts[row]):
+        if dead[links[row, i]]:
+            others, other_counts, other_row = _slot(graph, links[row, i], layer)
+            for j in range(other_counts[other_row]):
+                e = others[other_row, j]
+                if seen.marks[e] != walk and not dead[e]:
+                    seen.marks[e] = walk
+                    cand[c] = e
+                    c += 1
+    cand = np.sort(cand[:c])
+    cand_d = np.empty(c, dtype=np.float32)
+    for i in range(c):
+        cand_d[i] = distance_to(space.X[node], space.sq_norms[node], space, cand[i])
+    # Sorted by node before, and mergesort keeps that order among equal distances.
+    for i in np.argsort(cand_d, kind="mergesort"):
+        if n == limit:
+            break
+        if not heuristic or _far_from_all(space, cand[i], cand_d[i], kept[:n]):
+            kept[n] = cand[i]
+            n += 1
+    _set_links(graph, node, layer, kept[:n])
+
+
+@njit(cache=True)
+def _link_if_free(graph: GraphArrays, e: int, node: int, layer: int) -> None:
+    """Add `node` to e's list, unless it is there already or the list is full."""
+    links, counts, row = _slot(graph, e, layer)
+    n = counts[row]
+    if n == links.shape[1]:
+        return
+    for i in range(n):
+        if links[row, i] == node:
+            return
+    links[row, n] = node
+    counts[row] = n + 1
+
+
 # --- searching ---------------------------------------------------------------------------
 
 

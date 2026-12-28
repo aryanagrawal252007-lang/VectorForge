@@ -976,3 +976,140 @@ processes; memory is the program's own, which does not include mapped files):
 cannot be cleared. The main reason to map files, an index larger than memory, was not measured: the
 largest here is 66 MB. The later queries of a mapped brute force index were about 2% faster with warm
 files; why was not investigated.
+
+## E10. Deleting vectors: HNSW repair, compaction and insert speed (step 21)
+
+**Question.** How do recall and query time change as vectors are deleted, before and after `compact()`,
+and against an index built again from the vectors that are left? Does linking back in the repair of the
+HNSW graph pay off? How fast are deletes, compaction and inserts?
+
+**Predictions for 100K** (written before this run):
+
+1. HNSW loses less than 1 point of recall@10 when 10% of the vectors are deleted at random.
+2. At 40%, the repaired HNSW graph stays within 2 points of a rebuild.
+3. Deleting saves brute force no time until `compact()`. With 40% deleted, a query then takes about 40%
+   less time, which is about 1.67x faster.
+4. `compact()` does not change HNSW's recall at all, because the graph is the same.
+
+1 and 2 were informed by tests on 100K vectors with four seeds, made to choose the repair rule before it
+was written. 3 and 4 are blind.
+
+**Setup.** Clustered data (100 clusters), D = 128, seed 0, k = 10, 1,000 queries, one thread, default
+settings of each index (IVF: sqrt(N) cells, nprobe 8; HNSW: M = 16, ef_construction = 100, ef_search = 50,
+compiled). Each row starts from a copy of the same built index and deletes 0, 5, 10, 20 or 40% of it in one
+call, with `auto_compact=False`. The index is then measured, compacted, measured again and compared with one
+built from the vectors that are left. After every delete the exact answers are computed again from those
+vectors.
+
+- *Random:* any vectors. Every query keeps most of its neighbours.
+- *Whole clusters:* 5, 10, 20 or 40 of the 100 clusters. Queries that belong to a deleted cluster lose all
+  their near neighbours at once.
+- *Unreachable:* live nodes that no walk along the links of layer 0 gets to from the entry point.
+
+**Command.** `python benchmarks/bench_delete.py` (3 min 16 s) → `benchmarks/results/delete.csv`,
+`delete_link_back.csv`, `delete_speed.csv`, `benchmarks/plots/delete.png`.
+
+**Result 1: recall@10 at 100K.** `compact()` changed no recall in any row, so it has no column.
+
+| deleted | IVF after `delete` | IVF built again | HNSW after `delete` | HNSW built again | unreachable nodes, HNSW after `delete` | built again |
+|---|---:|---:|---:|---:|---:|---:|
+| nothing | 1.0000 | | 0.9568 | | 178 | |
+| 5% random | 1.0000 | 1.0000 | 0.9678 | 0.9636 | 168 | 165 |
+| 10% random | 1.0000 | 1.0000 | 0.9702 | 0.9769 | 148 | 143 |
+| 20% random | 1.0000 | 1.0000 | 0.9699 | 0.9759 | 141 | 122 |
+| 40% random | 1.0000 | 1.0000 | 0.9851 | 0.9859 | 91 | 69 |
+| 5 clusters | 0.9945 | 0.9930 | 0.9295 | 0.9347 | 172 | 169 |
+| 10 clusters | 0.9869 | 0.9880 | 0.9051 | 0.8979 | 158 | 151 |
+| 20 clusters | 0.9817 | 0.9769 | 0.8521 | 0.8582 | 136 | 130 |
+| 40 clusters | 0.9706 | 0.9532 | 0.7462 | 0.7766 | 105 | 99 |
+
+Brute force is exact in every row. At 10K, random deletes cost no recall at all, no node is unreachable, and
+with 40 clusters gone HNSW has 0.967 (built again 0.966) and IVF 0.993 (0.990).
+
+**Result 2: the queries whose own cluster is gone** (recall@10, 100K):
+
+| clusters deleted | IVF after `delete` | IVF built again | HNSW after `delete` | HNSW built again |
+|---:|---:|---:|---:|---:|
+| 5 | 0.898 | 0.870 | 0.426 | 0.417 |
+| 10 | 0.881 | 0.891 | 0.439 | 0.357 |
+| 20 | 0.915 | 0.893 | 0.444 | 0.464 |
+| 40 | 0.929 | 0.887 | 0.436 | 0.505 |
+
+For all other queries IVF stays at 1.000 and HNSW at 0.958-0.967. A separate check with 40 clusters gone (not
+part of the script) shows why these are hard: their 10 nearest neighbours lie in 2.5 clusters on average, and
+in 1.0 for the other queries. A wider search helps: ef_search 50, 200 and 800 find 0.44, 0.73 and 0.96 of
+them, at 0.08, 0.18 and 0.59 ms per query.
+
+**Result 3: query time and memory, 100K, random deletes** (ms per query, one at a time; MB):
+
+| deleted | brute force after `delete` | after `compact` | IVF after `delete` | after `compact` | HNSW after `delete` | after `compact` | HNSW memory after `delete` | after `compact` |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0% | 2.82 | | 0.349 | | 0.076 | | 79.3 | |
+| 5% | 2.77 | 2.61 | 0.321 | 0.322 | 0.078 | 0.075 | 79.0 | 75.6 |
+| 10% | 2.79 | 2.50 | 0.326 | 0.313 | 0.075 | 0.077 | 78.7 | 71.9 |
+| 20% | 2.78 | 2.24 | 0.288 | 0.287 | 0.071 | 0.070 | 78.0 | 61.9 |
+| 40% | 2.83 | 1.69 | 0.240 | 0.231 | 0.063 | 0.060 | 76.7 | 47.0 |
+
+![Recall and query time as vectors are deleted](benchmarks/plots/delete.png)
+
+**Result 4: linking back in HNSW's repair, 100K, four seeds** (mean recall@10, and unreachable nodes):
+
+| deleted | not linking back | linking back | built again | unreachable: not linking back | linking back | built again |
+|---|---:|---:|---:|---:|---:|---:|
+| nothing | 0.9626 | 0.9626 | 0.9626 | 177-178 | 177-178 | 177-178 |
+| 10% random | 0.9634 | **0.9716** | 0.9715 | 172-173 | 146-148 | 141-147 |
+| 40% random | 0.9677 | **0.9849** | 0.9882 | 172-176 | 89-92 | 67-69 |
+| 10 clusters | 0.8980 | **0.9043** | 0.8981 | 158-160 | 158-160 | 151-157 |
+| 40 clusters | 0.7286 | **0.7509** | 0.7701 | 105-110 | 103-110 | 98-99 |
+
+Linking back was better in all 16 comparisons (4 deletes x 4 seeds), by 0.5 to 3.4 points. The seeds change
+HNSW's random levels; the data and the deleted vectors are the same.
+
+**Result 5: speed at 100K** (ms per call, and vectors per second):
+
+| | brute force | IVF | HNSW |
+|---|---:|---:|---:|
+| delete 1 | 0.05 | 5.3 | 8.8 |
+| delete 100 in one call | 0.09 | 5.4 | 18.5 |
+| delete 10,000 in one call | 3.2 (3.2 M/s) | 8.2 (1.2 M/s) | 677 (15 K/s) |
+| `compact()` with 20% dead | 12 | 16 | 23 |
+| insert one by one | 0.008 (126 K/s) | 5.8 (173/s) | 0.144 (6.9 K/s) |
+| insert 1,000 at a time | 0.24 (4.1 M/s) | 6.9 (145 K/s) | 124 (8.1 K/s) |
+
+**Against the predictions.**
+
+1. *Right.* With 10% deleted at random, HNSW's recall rose by 1.3 points: a smaller index is easier to search.
+2. *Right for random deletes, wrong for whole clusters.* At 40% the repaired graph is 0.1 points behind a
+   rebuild after random deletes, but 3.0 points after deleting clusters (1.9 on average over four seeds).
+3. *Right.* 2.82 ms with nothing deleted, 2.83 ms with 40% deleted, 1.69 ms after `compact()`: 40% less time,
+   1.67x faster.
+4. *Right,* in all 16 rows.
+
+**What it shows.**
+
+- Repairing is good enough to skip the rebuild after random deletes. After whole clusters are deleted most of
+  the loss is not the repair's fault: a rebuilt HNSW loses nearly as much, because the remaining neighbours
+  are harder to find.
+- For HNSW and IVF, `compact()` is about memory (79 to 47 MB with 40% deleted), not speed: neither visits dead
+  rows. For brute force it is about both.
+- `compact()` takes 19-33 ms for HNSW at 100K, and building takes 9 s (E9).
+- Delete in batches. HNSW must read every list to find the links to a dead node, and IVF sorts its lists
+  again, whether 1 or 100 vectors go. For IVF the same holds for inserts.
+
+**What the first run found.** It had the same data and settings, and led to three changes before this run:
+
+- *IVF spent its probes on empty cells.* Deleted clusters leave cells without vectors, whose centroids are
+  still the nearest ones. With 40 clusters gone recall was 0.836, and 84 of 1,000 queries got fewer than 10
+  results although 60% of the vectors were left. Empty cells are now ranked last: 0.971, no short results.
+  Those queries take longer (0.23 → 0.37 ms), because they now scan 8 cells with vectors in them.
+- *Deleting one vector from HNSW took 30 ms.* The compiled code called a function for every list, although
+  most have no link to a dead node. Checking first gives the same graphs in 8.8 ms.
+- *"Built again" was timed about 7% too slow,* because its arrays came from another process and were not in
+  large memory pages. They are now copied first.
+
+HNSW's recall and the whole of Result 4 came out the same in both runs.
+
+**Limits.** Results 1 to 3 use one seed, and differences of about half a point between seeds are normal
+(Result 4), so the crossing lines in the plot mean "about equal". One synthetic dataset with well-separated
+clusters. One delete from a full index, not many rounds of deletes and inserts. HNSW's `ef_search` is the
+default; Result 2 shows that it matters most for queries far from any stored vector.

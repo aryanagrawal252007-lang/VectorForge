@@ -36,7 +36,10 @@ from typing import IO, Any
 import numpy as np
 
 FORMAT = "vectorforge-index"
-VERSION = 1  # raise it whenever older code would misread the files
+# Raise it whenever older code would misread the files. 2: rows can be deleted (id -1), which
+# version 1 does not know. Files of version 1 mean the same in version 2, so both can be read.
+VERSION = 2
+READABLE = (1, 2)
 HEADER = "header.json"
 
 
@@ -205,10 +208,10 @@ def _read_header(folder: Path) -> dict[str, Any]:
         raise IndexFileError(f"cannot read {file}: {error}") from error
     if not isinstance(header, dict) or header.get("format") != FORMAT:
         raise IndexFileError(f"{file} does not describe a VectorForge index")
-    if header.get("version") != VERSION:
+    if header.get("version") not in READABLE:
         raise IndexFileError(
             f"{folder} was saved in format version {header.get('version')!r}, but this "
-            f"VectorForge reads and replaces only version {VERSION}"
+            f"VectorForge reads and replaces only versions {', '.join(map(str, READABLE))}"
         )
     names = header.get("arrays")
     # The names become file names: "../x" would lead out of the folder.

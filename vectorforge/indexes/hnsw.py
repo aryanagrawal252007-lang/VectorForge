@@ -222,6 +222,9 @@ class HNSWIndex(Index):
     layer 0 with ef = max(ef_search, k), and the k nearest of those. ef_search trades recall
     for speed; it can be changed without rebuilding, or passed per call.
 
+    Delete: a deleted node is taken out of the graph at once, and the lists that lose a link to it
+    are repaired (_unlink), so no search walks over dead nodes. compact only renumbers.
+
     Graph nodes are the VectorStore's rows; results are mapped back to the user's ids. The
     graph depends on the insertion order and the seed (the levels): the same data, order and
     seed always give the same graph.
@@ -238,6 +241,9 @@ class HNSWIndex(Index):
                  which may shrink a list ((2M)^2 x D)
         build    N inserts; the paper reports O(N log N) in total
         search   one greedy search_layer per upper layer + one with ef_search on layer 0
+        delete   O(N x M) per call to find the links to the deleted nodes, however few they are,
+                 + up to 2M x 2M candidates x D for each list to repair: delete in batches
+        compact  O(N x (D + M))
         memory   the store + the graph: (8M + 16) B per node plus upper rows, ~149 B at M = 16;
                  compiled code adds 4 B per node of visited marks
     """
@@ -413,8 +419,85 @@ class HNSWIndex(Index):
 
         return distances
 
-    def delete(self, ids: ArrayLike) -> None:
-        raise NotImplementedError("deleting vectors comes in step 21 (tombstones + repair)")
+    # --- deleting (see Index.delete and Index.compact) ------------------------------------
+
+    @property
+    def dead_fraction(self) -> float:
+        return self._store.dead_fraction
+
+    def delete(
+        self, ids: ArrayLike, *, auto_compact: bool = True, link_back: bool = True
+    ) -> None:  # fmt: skip
+        """Delete vectors and repair the graph around them. Costs O(N x M) even for one id, so
+        delete many in one call. link_back=False is kept for comparison (EXPERIMENTS.md, E10)."""
+        rows = self._store.delete(ids)
+        if len(rows):
+            self._unlink(rows, link_back)
+        if auto_compact:
+            self._compact_if_needed()
+
+    def compact(self) -> None:
+        """The graph keeps its links under new numbers, so nothing is searched or built again."""
+        if len(self._store.dead_rows):
+            self._graph.compact(self._store.compact())
+            self._seen = None  # sized for the old number of nodes
+
+    def _unlink(self, rows: np.ndarray, link_back: bool) -> None:
+        """Take nodes out of the graph and repair every list that had a link to one of them.
+
+        Why repair: nodes are also the roads. In the chain A -> B -> C, deleting B would leave C
+        out of reach. So, on each layer:
+          1. _fill_gaps: a list that lost links gets new ones, chosen from the lists of the
+             nodes it lost. Here A finds C in B's list.
+          2. Its nodes link back to it where they have a free place, as after an insertion.
+             Otherwise the new links are all one-way, and recall suffers (E10).
+        The links that a list still has are kept: choosing the whole list again would drop
+        some of them by the heuristic, and was worse.
+        """
+        graph = self._graph
+        dead = np.zeros(len(graph), dtype=bool)
+        dead[rows] = True
+        if self._compiled:
+            _load_compiled(True).unlink(
+                *self._compiled_state(), dead, self._selection == "heuristic", link_back
+            )
+        else:
+            for layer in range(graph.max_level + 1):
+                nodes = [p for p in graph.linking_to(dead, layer).tolist() if not dead[p]]
+                for node in nodes:
+                    self._fill_gaps(node, layer, dead)
+                for node in nodes if link_back else []:
+                    for other in graph.neighbors(node, layer).tolist():
+                        links = graph.neighbors(other, layer)
+                        if len(links) < graph.max_degree(layer) and node not in links:
+                            graph.set_neighbors(other, layer, np.append(links, node))
+        graph.remove_nodes(rows)
+
+    def _fill_gaps(self, node: int, layer: int, dead: np.ndarray) -> None:
+        """Drop node's links to dead nodes, and fill the free places from those nodes' lists.
+
+        Candidates are the live neighbours of the dead neighbours, nearest first. With the
+        heuristic, one is linked only if it is at least as far from every link in the list as
+        from the node itself (the rule of select_heuristic, starting with the links it has).
+        """
+        graph = self._graph
+        links = graph.neighbors(node, layer)
+        kept, gone = links[~dead[links]].tolist(), links[dead[links]].tolist()
+        cand = np.unique(np.concatenate([graph.neighbors(x, layer) for x in gone]))
+        cand = cand[~dead[cand] & (cand != node) & ~np.isin(cand, kept)]
+        if len(cand):
+            X, sq_norms = self._store.vectors, self._store.sq_norms
+            d = store_distances(X[node][None, :], X[cand], sq_norms[cand], self.metric)[0]
+            for i in np.lexsort((cand, d)).tolist():  # nearest first, ties to the lower node
+                if len(kept) == graph.max_degree(layer):
+                    break
+                if self._selection == "heuristic" and kept:
+                    to_kept = store_distances(X[cand[i]][None, :], X[kept], sq_norms[kept],
+                                              self.metric)[0]  # fmt: skip
+                    if (to_kept < d[i]).any():
+                        continue
+                kept.append(int(cand[i]))
+        graph.set_neighbors(node, layer, kept)
 
     # --- saving and loading (see Index.save and Index.load) ------------------------------
 
@@ -446,8 +529,10 @@ class HNSWIndex(Index):
             index._store = VectorStore.from_saved(header, arrays)
             state = header["state"]
             index._graph = LayeredGraph.from_saved(
-                index._m, len(index), state["entry_point"], arrays
+                index._m, index._store.n_rows, state["entry_point"], arrays
             )
+            if not np.array_equal(index._graph.levels < 0, index._store.row_to_id < 0):
+                raise ValueError("levels and ids do not agree on which rows are deleted")
             index._rng.bit_generator.state = state["rng"]
         return index
 

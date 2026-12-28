@@ -16,6 +16,7 @@ from numpy.typing import ArrayLike
 from vectorforge.persistence import check_array
 
 EMPTY = -1  # an unused neighbour slot, and the entry point of an empty graph
+DELETED = -1  # the level of a deleted node: it lives on no layer
 
 
 def _check_int(name: str, value: object, minimum: int) -> None:
@@ -52,6 +53,15 @@ def _grown(array: np.ndarray, rows: int, fill: int) -> np.ndarray:
     out = np.full((rows, *array.shape[1:]), fill, dtype=array.dtype)
     out[: array.shape[0]] = array
     return out
+
+
+def _upper_starts(levels: np.ndarray) -> np.ndarray:
+    """Where each node's upper rows begin: after those of all the nodes before it.
+
+    Example: levels [0, 2, -1, 1] give [0, 0, 2, 2]: node 1 owns rows 0-1 and node 3 row 2.
+    """
+    owned = np.maximum(levels, 0)
+    return np.cumsum(owned, dtype=np.int64) - owned
 
 
 def _check_lists(name: str, links: np.ndarray, counts: np.ndarray, n: int) -> None:
@@ -105,12 +115,18 @@ class LayeredGraph:
     An edge on layer l must point to a node that lives on layer l, or a search could step onto
     a node with no list there. set_neighbors refuses such edges, self-loops and repeats.
 
+    A deleted node keeps its number and its row in links0 until `compact`, but its level becomes
+    -1: it lives on no layer, has no links, and no link may lead to it.
+
     Complexity (n nodes, M links):
         add_node         O(1) amortised (an O(n) copy each time the arrays double)
         neighbors        O(1): a view, no copy
         set_neighbors    O(M), checks included
         layer_sizes      O(n)
         reachable        O(nodes + links on the layer): one BFS
+        linking_to       O(n x M): links are one-way, so finding who links to a node means
+                         reading every list
+        remove_nodes     O(n); compact O(n x M)
         memory           (8M + 16) B per node of capacity, plus (4M + 4) B per upper row;
                          a node has 1 / (M - 1) upper rows on average: ~149 B per node at M = 16
     """
@@ -133,6 +149,7 @@ class LayeredGraph:
         self._max_level = -1
 
     def __len__(self) -> int:
+        """Number of nodes, deleted ones too: node ids are 0..len-1."""
         return self._n
 
     @property
@@ -151,7 +168,7 @@ class LayeredGraph:
 
     @property
     def levels(self) -> np.ndarray:
-        """Every node's top layer, as a read-only int32 view."""
+        """Every node's top layer (-1 if deleted), as a read-only int32 view."""
         view = self._levels[: self._n]
         view.flags.writeable = False
         return view
@@ -199,15 +216,17 @@ class LayeredGraph:
         Compiled code follows links without checking them, so one damaged number could make it
         read outside the arrays: a crash of the whole program, or silently wrong results. So
         this checks everything that a walk uses as a position: levels, list lengths, links, the
-        layers they lead to, and the entry point. It does not look for damage that cannot do
-        this, such as a repeated link. Raises ValueError or KeyError.
+        layers they lead to, and the entry point, and that nothing leads to a deleted node. It
+        does not look for damage that cannot do this, such as a repeated link. Raises ValueError
+        or KeyError.
         O(N x M), which reads the whole graph (~141 B per node at M = 16), mapped or not.
         """
         graph = cls(m, capacity=1)
         levels = check_array(arrays, "levels", np.int32, (n,))
-        if (levels < 0).any():
-            raise ValueError("levels has a negative level")
-        rows = int(levels.sum(dtype=np.int64))  # node i owns levels[i] upper rows
+        if (levels < DELETED).any():
+            raise ValueError("levels has a level below -1")
+        owned = np.maximum(levels, 0)  # node i owns levels[i] upper rows, a deleted one none
+        rows = int(owned.sum(dtype=np.int64))
         links0 = check_array(arrays, "links0", np.int32, (n, 2 * graph.m))
         count0 = check_array(arrays, "count0", np.int32, (n,))
         upper = check_array(arrays, "upper", np.int32, (rows, graph.m))
@@ -215,16 +234,20 @@ class LayeredGraph:
         _check_lists("links0", links0, count0, n)
         _check_lists("upper", upper, upper_count, n)
 
+        deleted = levels == DELETED
+        if deleted.any() and (count0[deleted].any() or deleted[links0[links0 != EMPTY]].any()):
+            raise ValueError("links0 has a link from or to a deleted node")
+
         # Example: levels [0, 2, 1] give upper_start [0, 0, 2]; the 3 upper rows are on layers
         # 1, 2 (node 1) and 1 (node 2). A link on layer l must lead to a node that lives there.
-        upper_start = np.cumsum(levels, dtype=np.int64) - levels
-        layers = np.arange(rows) - np.repeat(upper_start, levels) + 1
+        upper_start = _upper_starts(levels)
+        layers = np.arange(rows) - np.repeat(upper_start, owned) + 1
         row, place = np.nonzero(upper != EMPTY)
         if (levels[upper[row, place]] < layers[row]).any():
             raise ValueError("upper has a link to a node that does not live on that layer")
 
         _check_int("the entry point", entry_point, EMPTY)
-        if n == 0:
+        if deleted.all():  # also if there are no nodes at all
             if entry_point != EMPTY:
                 raise ValueError(f"an empty graph has no entry point, got {entry_point}")
         elif not 0 <= entry_point < n or levels[entry_point] != levels.max():
@@ -294,7 +317,8 @@ class LayeredGraph:
 
     def layer_sizes(self) -> np.ndarray:
         """Number of nodes on each layer 0..max_level (a node on layer l is on all below it)."""
-        exactly = np.bincount(self._levels[: self._n], minlength=self._max_level + 1)
+        levels = self._levels[: self._n]
+        exactly = np.bincount(levels[levels != DELETED], minlength=self._max_level + 1)
         return exactly[::-1].cumsum()[::-1]
 
     def nodes_on(self, layer: int) -> np.ndarray:
@@ -332,6 +356,63 @@ class LayeredGraph:
                     queue.append(nb)
         return np.flatnonzero(seen)
 
+    # --- deleting nodes ----------------------------------------------------------------
+
+    def linking_to(self, mask: np.ndarray, layer: int) -> np.ndarray:
+        """The nodes with a link on `layer` to a node in `mask` (n booleans), in id order."""
+        nodes = self.nodes_on(layer)
+        if layer == 0:
+            links = self._links0[nodes]
+        else:
+            links = self._upper[self._upper_start[nodes] + layer - 1]
+        # An unused place holds -1, which would look up the last node: leave those out.
+        return nodes[((links != EMPTY) & mask[links]).any(axis=1)]
+
+    def remove_nodes(self, nodes: np.ndarray) -> None:
+        """Mark nodes as deleted, drop their lists and, if needed, choose a new entry point.
+
+        Links that lead to them must be gone already (HNSWIndex._unlink replaces them): this
+        class holds no vectors, so it could not choose good ones.
+        """
+        n, dead = self._n, np.zeros(self._n, dtype=bool)
+        dead[nodes] = True
+        rows = np.repeat(~dead, np.maximum(self._levels[:n], 0))  # upper rows that stay
+        used, left = len(rows), int(rows.sum())
+        # Close the gaps, so that upper rows are always the live nodes' rows, in node order.
+        # Then the levels alone say where each node's rows are, also in a saved file.
+        self._upper[:left] = self._upper[:used][rows]
+        self._upper[left:used] = EMPTY
+        self._upper_count[:left] = self._upper_count[:used][rows]
+        self._upper_count[left:used] = 0
+        self._n_upper = left
+        self._links0[nodes] = EMPTY
+        self._count0[nodes] = 0
+        self._levels[nodes] = DELETED
+        self._upper_start[:n] = _upper_starts(self._levels[:n])
+        if n and dead[self._entry]:
+            top = int(self._levels[:n].argmax())  # the lowest id among the highest level
+            self._max_level = int(self._levels[top])
+            self._entry = top if self._max_level != DELETED else EMPTY
+
+    def compact(self, kept: np.ndarray) -> None:
+        """Renumber: node kept[i] becomes node i, and the others, all deleted, disappear.
+
+        `kept` must be in ascending order. Every list keeps its links and their order, so a
+        search takes the same walk as before. Example: kept [0, 2, 3] turns the list [2, 0]
+        into [1, 0].
+        """
+        new = np.full(self._n, EMPTY, dtype=np.int32)
+        new[kept] = np.arange(len(kept))
+        links0, upper = self._links0[kept], self._upper[: self._n_upper]
+        self._links0 = np.where(links0 == EMPTY, EMPTY, new[links0]).astype(np.int32)
+        self._upper = np.where(upper == EMPTY, EMPTY, new[upper]).astype(np.int32)
+        self._count0 = self._count0[kept]
+        self._upper_count = self._upper_count[: self._n_upper].copy()
+        self._levels = self._levels[kept]
+        self._upper_start = _upper_starts(self._levels)
+        self._n = len(kept)
+        self._entry = int(new[self._entry]) if self._entry != EMPTY else EMPTY
+
     def _slot(self, node: int, layer: int) -> tuple[np.ndarray, np.ndarray, int]:
         """(links, counts, row) that hold node's list on `layer`, after checking both."""
         if (
@@ -342,6 +423,8 @@ class LayeredGraph:
             raise IndexError(f"node {node!r} is not in the graph ({self._n} nodes)")
         _check_int("layer", layer, 0)
         level = int(self._levels[node])
+        if level == DELETED:
+            raise ValueError(f"node {node} was deleted")
         if layer > level:
             raise ValueError(f"node {node} lives on layers 0..{level}, not on layer {layer}")
         if layer == 0:

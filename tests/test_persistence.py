@@ -185,8 +185,8 @@ def test_the_header_is_readable_and_takes_numpy_integers(tmp_path):
     index.build(IDS, X)
     index.save(tmp_path / "idx")
     header = json.loads((tmp_path / "idx" / HEADER).read_text())
-    assert (header["version"], header["type"], header["dim"]) == (1, "ivf", DIM)
-    assert (header["metric"], header["count"]) == ("l2", N)
+    assert (header["version"], header["type"], header["dim"]) == (2, "ivf", DIM)
+    assert (header["metric"], header["count"], header["rows"]) == ("l2", N, N)
     assert header["params"] == {"nlist": 4, "nprobe": 8, "train_size": 300, "seed": 3}
     assert {f"{name}.npy" for name in header["arrays"]} | {HEADER} == set(contents(tmp_path / "idx"))
 
@@ -262,7 +262,7 @@ def assert_refused(folder, match, load=HNSWIndex.load):
 
 
 def test_other_versions_are_refused(saved):
-    for version in (2, 0, "1", None):
+    for version in (3, 0, "1", None):
         edit_header(saved, version=version)
         assert_refused(saved, re.escape(f"format version {version!r}, but this VectorForge reads"))
         assert_refused(saved, "format version", VectorForge.load)
@@ -359,10 +359,12 @@ DAMAGE = {
     "a count above 2M": ("count0", _set(5, 9), "length is not in 0..8"),
     "a negative count": ("count0", _set(5, -1), "length is not in 0..8"),
     "an upper count above M": ("upper_count", _set(0, 5), "length is not in 0..4"),
-    "a negative level": ("levels", _set(5, -1), "negative level"),
+    "a level below -1": ("levels", _set(5, -2), "level below -1"),
+    "a deleted node with links": ("levels", _set(5, -1), "from or to a deleted node"),
     "a level that is too high": ("levels", _set(5, 9), "upper.npy holds"),
     "the same id twice": ("ids", _set(5, int(IDS[6])), "same id more than once"),
-    "a negative id": ("ids", _set(5, -1), "negative id"),
+    "a negative id": ("ids", _set(5, -2), "negative id"),
+    "a tombstone too many": ("ids", _set(5, -1), f"{N - 1} live ids, expected {N}"),
 }
 
 
@@ -395,7 +397,7 @@ def test_other_damage_in_the_header_is_one_clear_error(saved):
     header = json.loads((saved / HEADER).read_text())
     params, state = header["params"], header["state"]
     for changes in (
-        {"count": N - 1}, {"count": None}, {"dim": 0}, {"dim": "12"}, {"metric": "l1"},
+        {"count": N - 1}, {"rows": N - 1}, {"count": None}, {"dim": 0}, {"dim": "12"}, {"metric": "l1"},
         {"params": params | {"m": 1}}, {"params": params | {"m": 5}}, {"params": []},
         {"params": params | {"unknown": 1}}, {"params": params | {"ef_search": 0}},
         {"state": None}, {"state": {}}, {"state": state | {"rng": {}}},
@@ -410,7 +412,7 @@ def test_other_damage_in_the_header_is_one_clear_error(saved):
 
 def test_damaged_ivf_cells_are_found(tmp_path):
     index = built("ivf")
-    for name, where, value in (("labels", 5, 9), ("labels", 5, -1)):
+    for name, where, value in (("labels", 5, 9), ("labels", 5, -2)):
         index.save(tmp_path / "idx")
         array = np.load(tmp_path / "idx" / f"{name}.npy")
         array[where] = value
