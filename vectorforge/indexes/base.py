@@ -10,23 +10,11 @@ from numpy.typing import ArrayLike
 from vectorforge.store import RowFilter, VectorStore
 
 MISSING_ID = -1  # pads results when fewer than k neighbours exist (reserved by VectorStore)
+# Queries per chunk in every search_batch. Fewer cost brute force speed (its matrix multiply needs
+# some rows to be fast), more leave the processor's cache: 100K vectors, one thread, 8 / 32 / 128
+# queries: 1.10 / 0.78 / 1.35 ms per query.
+CHUNK_QUERIES = 32
 COMPACT_ABOVE = 0.2  # share of dead rows above which `delete` compacts by itself
-
-
-def pad_results(ids: np.ndarray, dists: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
-    """Pad (Q, k') results to exactly (Q, k) with id -1 and distance +inf.
-
-    Keeps batch results rectangular even when an index finds fewer than k neighbours (k > N
-    here; later, an approximate index that finds too few candidates). +inf sorts after every
-    real distance, so a padded slot can never be mistaken for a neighbour.
-    """
-    missing = k - ids.shape[1]
-    if missing <= 0:
-        return ids, dists
-    q = ids.shape[0]
-    ids = np.concatenate([ids, np.full((q, missing), MISSING_ID, dtype=np.int64)], axis=1)
-    dists = np.concatenate([dists, np.full((q, missing), np.inf, dtype=dists.dtype)], axis=1)
-    return ids, dists
 
 
 class Index(ABC):
@@ -39,9 +27,12 @@ class Index(ABC):
     Rules shared by all indexes:
       - distances follow the score convention: smaller = more similar (DESIGN.md, step 6)
       - a search returns exactly k results per query, best first; missing slots are padded
-        with id -1 and distance +inf (`pad_results`)
+        with id -1 and distance +inf, which sorts after every real distance
       - ids are the user's non-negative integer ids (see VectorStore)
       - the vectors are rows of a VectorStore, and rows never leave the index
+      - any number of threads may search one index at the same time, but not during a build, add,
+        delete or compact, and not before load has returned it. No index checks this: whoever
+        changes an index that others are searching has to put a lock around both
     """
 
     _store: VectorStore
@@ -123,12 +114,22 @@ class Index(ABC):
 
     @abstractmethod
     def search_batch(
-        self, queries: ArrayLike, k: int, *, allowed: RowFilter | None = None
+        self,
+        queries: ArrayLike,
+        k: int,
+        *,
+        allowed: RowFilter | None = None,
+        n_threads: int = 1,
     ) -> tuple[np.ndarray, np.ndarray]:
         """The k nearest neighbours of each query (Q, D): ids (Q, k) and distances (Q, k).
 
         With `allowed`, among the vectors that pass: every result passes, and there are k of
         them whenever at least k vectors pass. The distances are the same as without a filter.
+
+        `n_threads` threads share the batch, CHUNK_QUERIES queries at a time (see
+        vectorforge.threads). The results are the same, bit for bit, for every number of threads.
+        It answers more queries per second; no single query gets faster, so a batch that fits
+        into one chunk gains nothing.
         """
 
     @abstractmethod

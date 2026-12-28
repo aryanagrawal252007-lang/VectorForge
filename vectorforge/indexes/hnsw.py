@@ -10,7 +10,8 @@ installed; the Python versions here are the reference they are tested against.
 """
 
 import heapq
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 from typing import NamedTuple, Self
@@ -18,7 +19,7 @@ from typing import NamedTuple, Self
 import numpy as np
 from numpy.typing import ArrayLike
 
-from vectorforge.indexes.base import MISSING_ID, Index
+from vectorforge.indexes.base import CHUNK_QUERIES, MISSING_ID, Index
 from vectorforge.indexes.flat import scan, store_distances
 from vectorforge.indexes.hnsw_graph import (
     EMPTY,
@@ -30,6 +31,7 @@ from vectorforge.indexes.hnsw_graph import (
 from vectorforge.metrics import normalize
 from vectorforge.persistence import load_folder, rebuilding, save_folder
 from vectorforge.store import RowFilter, VectorStore
+from vectorforge.threads import run_chunks
 
 SELECTIONS = ("heuristic", "simple")
 
@@ -302,7 +304,7 @@ class HNSWIndex(Index):
         self._graph = LayeredGraph(self._m)
         # Only whether, not the module itself: an index must be picklable to reach other processes.
         self._compiled = _load_compiled(compiled) is not None
-        self._seen = None  # compiled code's visited marks, made when first needed
+        self._marks = []  # visited marks that no walk is using now (_borrow_marks)
 
     # --- read-only information -----------------------------------------------------
 
@@ -319,7 +321,7 @@ class HNSWIndex(Index):
 
     @property
     def nbytes(self) -> int:
-        marks = 0 if self._seen is None else self._seen.marks.nbytes
+        marks = sum(seen.marks.nbytes for seen in self._marks)
         return self._store.nbytes + self._graph.nbytes + marks
 
     @property
@@ -363,7 +365,7 @@ class HNSWIndex(Index):
         rows = store.add_batch(ids, vectors)  # validates everything first; normalises for cosine
         self._store = store
         self._graph = LayeredGraph(self._m, capacity=max(1, len(rows)))
-        self._seen = None
+        self._marks = []
         self._rng = np.random.default_rng(self._seed)  # the same seed rebuilds the same graph
         self._insert_rows(rows)
 
@@ -386,10 +388,11 @@ class HNSWIndex(Index):
         if entry == EMPTY:
             return  # the first node: nothing to link to yet
         if self._compiled:
-            _load_compiled(True).insert_node(
-                *self._compiled_state(), node, level, entry, top,
-                self._m, self._ef_construction, self._selection == "heuristic",
-            )  # fmt: skip
+            with self._borrow_marks() as seen:
+                _load_compiled(True).insert_node(
+                    *self._compiled_state(), seen, node, level, entry, top,
+                    self._m, self._ef_construction, self._selection == "heuristic",
+                )  # fmt: skip
             return
         distances = self._distances_to(self._store.vectors[row])
         ep = np.array([entry])
@@ -424,15 +427,32 @@ class HNSWIndex(Index):
         return select_heuristic(cand_d, pair, m)
 
     def _compiled_state(self) -> tuple:
-        """(space, graph arrays, visited marks): what every hnsw_fast call works on.
+        """(space, graph arrays): what every hnsw_fast call works on, besides visited marks.
 
         Collected again for each call, because adding vectors can replace any of the arrays.
         """
         fast, store = _load_compiled(True), self._store
-        if self._seen is None or len(self._seen.marks) < self._graph.capacity:
-            self._seen = fast.new_seen(self._graph.capacity)
         space = fast.Space(store.vectors, store.sq_norms, fast.METRIC_CODES[self.metric])
-        return space, self._graph.arrays(), self._seen
+        return space, self._graph.arrays()
+
+    @contextmanager
+    def _borrow_marks(self) -> Iterator[tuple]:
+        """Visited marks (hnsw_fast.Seen) that nobody else uses until the `with` block ends.
+
+        Used again and again, because making them costs O(N). So there are as many as there were
+        walks at the same time, 4 bytes per node each. No lock is needed: list.pop and list.append
+        are single steps that two threads cannot be inside of at once.
+        """
+        try:
+            seen = self._marks.pop()
+        except IndexError:  # none made yet, or all in use
+            seen = None
+        if seen is None or len(seen.marks) < self._graph.capacity:
+            seen = _load_compiled(True).new_seen(self._graph.capacity)
+        try:
+            yield seen
+        finally:
+            self._marks.append(seen)
 
     def _distances_to(self, query: np.ndarray) -> Callable[[np.ndarray], np.ndarray]:
         """distances(rows): from `query` (raw, or a stored vector) to those rows of the store."""
@@ -465,7 +485,7 @@ class HNSWIndex(Index):
         """The graph keeps its links under new numbers, so nothing is searched or built again."""
         if len(self._store.dead_rows):
             self._graph.compact(self._store.compact())
-            self._seen = None  # sized for the old number of nodes
+            self._marks = []  # sized for the old number of nodes
 
     def _unlink(self, rows: np.ndarray, link_back: bool) -> None:
         """Take nodes out of the graph and repair every list that had a link to one of them.
@@ -483,9 +503,10 @@ class HNSWIndex(Index):
         dead = np.zeros(len(graph), dtype=bool)
         dead[rows] = True
         if self._compiled:
-            _load_compiled(True).unlink(
-                *self._compiled_state(), dead, self._selection == "heuristic", link_back
-            )
+            with self._borrow_marks() as seen:
+                _load_compiled(True).unlink(
+                    *self._compiled_state(), seen, dead, self._selection == "heuristic", link_back
+                )
         else:
             for layer in range(graph.max_level + 1):
                 nodes = [p for p in graph.linking_to(dead, layer).tolist() if not dead[p]]
@@ -586,11 +607,14 @@ class HNSWIndex(Index):
         *,
         ef_search: int | None = None,
         allowed: RowFilter | None = None,
+        n_threads: int = 1,
     ) -> tuple[np.ndarray, np.ndarray]:
         """ids (Q, k) and distances (Q, k), best first, padded with -1 / +inf.
 
-        One query at a time: each walks its own path through the graph. Compiled code gets the
-        whole batch in one call, which only saves the cost of calling it once per query.
+        One query at a time: each walks its own path through the graph. Compiled code gets a whole
+        chunk of queries in one call, which only saves the cost of calling it once per query.
+
+        Several threads help only the compiled version. The Python version keeps the GIL.
         """
         queries = np.asarray(queries, dtype=np.float32)
         if queries.ndim != 2 or queries.shape[1] != self.dim:
@@ -606,15 +630,15 @@ class HNSWIndex(Index):
             return ids, dists
         ef = max(int(ef), int(k))
         if allowed is None:
-            self._walk(queries, k, ef, None, ids, dists)
+            self._walk(queries, k, ef, None, ids, dists, n_threads)
             return ids, dists
         passing = len(allowed.rows)
         if passing**2 <= _SCAN_SWITCH * ef * len(self):
-            return scan(self._store, queries, k, allowed)
-        self._walk(queries, k, min(ef, passing), allowed.mask, ids, dists)
+            return scan(self._store, queries, k, allowed, n_threads)
+        self._walk(queries, k, min(ef, passing), allowed.mask, ids, dists, n_threads)
         short = np.flatnonzero((ids != MISSING_ID).sum(axis=1) < min(k, passing))
         if len(short):  # some nodes cannot be reached from the entry point (E6)
-            ids[short], dists[short] = scan(self._store, queries[short], k, allowed)
+            ids[short], dists[short] = scan(self._store, queries[short], k, allowed, n_threads)
         return ids, dists
 
     def _walk(
@@ -625,6 +649,7 @@ class HNSWIndex(Index):
         allowed: np.ndarray | None,
         ids: np.ndarray,
         dists: np.ndarray,
+        n_threads: int,
     ) -> None:
         """Walk the graph for each query, and write what it finds into ids and dists."""
         row_to_id = self._store.row_to_id
@@ -633,19 +658,30 @@ class HNSWIndex(Index):
             queries = np.array(
                 normalize(queries) if self.metric == "cosine" else queries, order="C"
             )
-            rows = np.full_like(ids, MISSING_ID)
-            _load_compiled(True).search_rows(
-                *self._compiled_state(), queries, int(k), ef,
-                self._graph.entry_point, self._graph.max_level,
-                _NO_FILTER if allowed is None else allowed, rows, dists,
-            )  # fmt: skip
-            found = rows != MISSING_ID
-            ids[found] = row_to_id[rows[found]]
+            search_rows, state = _load_compiled(True).search_rows, self._compiled_state()
+            found_rows = np.full_like(ids, MISSING_ID)
+
+            def walk_chunk(start: int, stop: int) -> None:
+                with self._borrow_marks() as seen:
+                    search_rows(
+                        *state, seen, queries[start:stop], int(k), ef,
+                        self._graph.entry_point, self._graph.max_level,
+                        _NO_FILTER if allowed is None else allowed,
+                        found_rows[start:stop], dists[start:stop],
+                    )  # fmt: skip
+
+            run_chunks(walk_chunk, len(queries), CHUNK_QUERIES, n_threads)
+            found = found_rows != MISSING_ID
+            ids[found] = row_to_id[found_rows[found]]
             return
-        for i, query in enumerate(queries):
-            rows, d = self._search_rows(query, ef, allowed)
-            ids[i, : len(rows[:k])] = row_to_id[rows[:k]]
-            dists[i, : len(rows[:k])] = d[:k]
+
+        def walk_chunk(start: int, stop: int) -> None:
+            for i in range(start, stop):
+                rows, d = self._search_rows(queries[i], ef, allowed)
+                ids[i, : len(rows[:k])] = row_to_id[rows[:k]]
+                dists[i, : len(rows[:k])] = d[:k]
+
+        run_chunks(walk_chunk, len(queries), CHUNK_QUERIES, n_threads)
 
     def _search_rows(
         self, query: np.ndarray, ef: int, allowed: np.ndarray | None = None

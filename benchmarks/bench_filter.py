@@ -74,6 +74,7 @@ from vectorforge.indexes.hnsw_fast import (
     _next_walk,
     _slot,
     distance_to,
+    new_seen,
     walk_layer,
 )
 from vectorforge.indexes.ivf import IVFIndex
@@ -209,7 +210,7 @@ def measure(case, indexes):
     """One row per method for one filter."""
     allowed = {name: index.allow(case.passing) for name, index in indexes.items()}
     graph_index, switch = indexes["hnsw"], hnsw._SCAN_SWITCH
-    space, graph, seen = graph_index._compiled_state()
+    (space, graph), seen = graph_index._compiled_state(), new_seen(graph_index.graph.capacity)
     start = (graph_index.graph.entry_point, graph_index.graph.max_level)
     want, rounds = min(K, len(case.passing)), []
 
@@ -241,7 +242,7 @@ def measure(case, indexes):
 def tradeoff(case, index):
     """Walk and post-filtering, each collecting 10 to 200 vectors that pass."""
     allowed, switch = index.allow(case.passing), hnsw._SCAN_SWITCH
-    space, graph, seen = index._compiled_state()
+    (space, graph), seen = index._compiled_state(), new_seen(index.graph.capacity)
     start = (index.graph.entry_point, index.graph.max_level)
 
     def walk(ef):

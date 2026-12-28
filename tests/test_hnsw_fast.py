@@ -87,7 +87,7 @@ def test_arrays_that_grow_during_add_stay_in_step():
     vectors = whole_numbers(150, 5, seed=3)
     python, compiled = both(5, vectors, first=1, m=3, ef_construction=8)  # capacity 1, 2, 4, ...
     assert lists(compiled) == lists(python)
-    assert len(compiled._seen.marks) >= 150
+    assert [len(seen.marks) >= 150 for seen in compiled._marks] == [True]
 
 
 # --- the pieces --------------------------------------------------------------------------
@@ -124,9 +124,10 @@ def test_walk_layer_returns_what_search_layer_returns(ef):
     entry = np.array([5, 9, 5])  # one of them twice, and more of them than ef = 1 has room for
     for query in vectors[:20] + 1:
         expected = search_layer(index.graph, index._distances_to(query), entry, ef, 0)
-        got = hnsw_fast.walk_layer(
-            query, float(query @ query), *index._compiled_state(), entry, ef, 0
-        )
+        with index._borrow_marks() as seen:
+            got = hnsw_fast.walk_layer(
+                query, float(query @ query), *index._compiled_state(), seen, entry, ef, 0
+            )
         np.testing.assert_array_equal(got[0], expected[0])
         np.testing.assert_array_equal(got[1], expected[1])
 
@@ -144,11 +145,12 @@ def test_marks_are_wiped_when_the_walk_numbers_run_out():
     index = HNSWIndex(16, m=6, ef_construction=30, compiled=True)
     index.build(np.arange(300), ds.vectors)
     expected = index.search_batch(ds.queries, 10)
-    index._seen.marks[:] = 3  # "seen by walk 3", long ago
-    index._seen.walk[0] = 2**31 - 3
+    (seen,) = index._marks  # one thread has used one set of them
+    seen.marks[:] = 3  # "seen by walk 3", long ago
+    seen.walk[0] = 2**31 - 3
     got = index.search_batch(ds.queries, 10)
     np.testing.assert_array_equal(got[0], expected[0])
-    assert 0 < index._seen.walk[0] < 1000
+    assert 0 < seen.walk[0] < 1000
 
 
 def test_queries_in_any_layout_and_dtype_give_the_same_answer():

@@ -197,7 +197,7 @@ ascending; (N,) -> (k',), (Q, N) -> (Q, k'), k' = min(k, N).
 ## Index interface and FlatIndex (step 9)
 
 `vectorforge/indexes/base.py`: abstract class `Index` with `build`, `add`, `delete`, `search`,
-`search_batch`, `save`, `load`, `__len__`, and `pad_results`. `vectorforge/indexes/flat.py`:
+`search_batch`, `save`, `load` and `__len__`. `vectorforge/indexes/flat.py`:
 `FlatIndex(dim, metric)`, exact brute force on a `VectorStore`.
 
 - **One abstract interface.** Benchmarks, tests and the engine only use `Index`, so swapping
@@ -697,7 +697,7 @@ node), in the same insertion order:
   sliding a few numbers along is so cheap that it is faster at every ef tested (10 to 400).
 - **Visited marks instead of a set.** `marks[node]` holds the number of the last walk that saw the
   node, so a new walk only takes the next number and clears nothing: O(1) to start, 4 bytes per node.
-  Two walks must never share one set of marks at the same time; step 23 needs one per thread.
+  Two walks must never share one set of marks at the same time, so every thread borrows its own (step 23).
 - **SIMD distances.** SIMD instructions add several products at once, which changes the order of the
   sum. Float addition depends on the order in its last digit, so the compiler does this only with
   permission (fastmath `reassoc`): 18 ns per distance instead of 90-116 ns. The flags that assume there
@@ -988,3 +988,62 @@ such queries in 1.6 ms, and brute force all of them in 0.9 ms. The switch counts
 are. IVF finds 98% in 0.3 ms, and a larger `ef_search` helps HNSW. A filter used once costs more to make than
 its search, from 4 times as much (1% pass) to 200 times (all pass). With a kept filter, a search through the
 engine takes 0.04-0.28 ms, 0.01 ms more than the index alone.
+
+## Several threads (step 23)
+
+`search_batch(queries, k, n_threads=4)` and `IVFIndex.build(ids, vectors, n_threads=4)`. The default is 1.
+The benchmark for this (E12, `benchmarks/bench_threads.py`) has not been run yet.
+
+**Why threads work here at all.** The GIL (global interpreter lock) lets only one thread run Python code at a
+time. NumPy gives it back during large operations, and our compiled search does too (`nogil=True` on
+`search_rows`). Python code between those calls still takes turns.
+
+- *Not chosen: processes.* Each has its own GIL, but also its own memory: the index would have to be copied or
+  shared, and queries and results sent back and forth.
+- *Not chosen: Numba's `parallel=True`.* It would help only HNSW. One small helper (`run_chunks`, a
+  `ThreadPoolExecutor`) serves all three indexes and k-means.
+
+**Splitting the work.** A batch is cut into chunks of 32 queries, and an idle thread takes the next chunk. So a slow
+core simply does fewer of them. Every chunk writes to its own rows of the result, so no lock is needed. 32 was
+measured: with brute force at 100K, chunks of 8 / 32 / 128 queries take 1.10 / 0.78 / 1.35 ms per query on one
+thread. Before this step a chunk was as large as 256 MB allowed (223 queries at 100K), so batches are now 1.8x
+faster on one thread too. For the k-means assignment it is 2,048 rows.
+
+**The same results, bit for bit, for every number of threads.** Float arithmetic rounds, so the order of the
+operations matters.
+
+- *Chunks never depend on `n_threads`.* A matrix multiply of another shape uses other machine code at its edges and
+  can round the last digit differently. Neighbours were the same with every chunk size tried, distances not.
+- *k-means adds in a fixed order.* Threads only find each vector's nearest centroid and write it to that vector's
+  place. No thread adds anything up. The inertia and the new centroids are summed afterwards by one thread, always
+  in the same order. A test lets the last chunks finish first and gets the same bits.
+
+**What may run at the same time**
+
+| | with searches, `metadata(id)` and `save` | with a change |
+|---|---|---|
+| search, `metadata(id)`, `save` | yes, from any number of threads | **no** |
+| insert, delete, compact, build | **no** | **no** |
+
+Only one thread at a time may save. And nothing may use a collection before `load` has returned it. A search during a change could see half of it, for
+example a new vector whose links are not written yet. Nothing checks this rule. The lock that enforces it belongs to
+the REST API (step 29), the first place where strangers search and insert at the same time.
+
+**Three things that searches did share** (every one has a test that fails without the fix):
+
+- *HNSW's visited marks.* Walk 7 marks node A, walk 8 marks it too, and walk 7 takes A for new when it gets there by
+  another link. Each running walk now borrows its own marks (4 bytes per node, 0.4 MB at 100K) and gives them back.
+- *The SQLite connection.* Python's `sqlite3` keeps one prepared statement per SQL text. Two threads that ask
+  `rank < 20` and `rank < 200` share it, and one can put its number in before the other's query has run. With 8
+  threads about 3 of 1,000 filtered searches returned **wrong neighbours without any error**, before this step. Now
+  they take turns.
+- *The engine's kept filters.* Two threads that tidied up the dict at once got "dictionary changed size during
+  iteration". A lock is now held while the dict is looked at or changed, but not while a new filter is made.
+
+**Amdahl's law.** If a job takes R seconds that cannot be split and S that can, n threads need R + S/n. That
+assumes that every core is as fast as the first. This processor has 4 fast and 8 slow cores, so the law promises too
+much for 8 threads. The benchmark therefore also divides by what 8 threads really gain in a loop that uses nothing
+but the cores.
+
+**OpenBLAS has threads of its own** for large matrix multiplies. Together with ours there are more threads than
+cores. So set `OPENBLAS_NUM_THREADS=1` before Python starts when using `n_threads` > 1.

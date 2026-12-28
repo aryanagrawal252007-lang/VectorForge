@@ -8,16 +8,16 @@ from typing import NamedTuple, Self
 import numpy as np
 from numpy.typing import ArrayLike
 
-from vectorforge.indexes.base import MISSING_ID, Index
+from vectorforge.indexes.base import CHUNK_QUERIES, MISSING_ID, Index
 from vectorforge.indexes.flat import scan, store_distances
-from vectorforge.indexes.kmeans import kmeans
+from vectorforge.indexes.kmeans import chunk_rows, kmeans
 from vectorforge.metrics import normalize, squared_norms
 from vectorforge.persistence import check_array, load_folder, rebuilding, save_folder
 from vectorforge.store import RowFilter, VectorStore
+from vectorforge.threads import check_threads, run_chunks
 from vectorforge.topk import topk
 
 TRAIN_POINTS_PER_CELL = 256  # FAISS's max_points_per_centroid; E4: a sample costs < 1% inertia
-_CHUNK_BYTES = 256 * 2**20  # (chunk, nlist) distances + top-k indices: ~256 MiB per chunk
 
 
 def _check_count(name: str, value: object, *, allow_none: bool = False) -> None:
@@ -170,8 +170,13 @@ class IVFIndex(Index):
 
     # --- building ----------------------------------------------------------------------
 
-    def build(self, ids: ArrayLike, vectors: ArrayLike) -> None:
-        """Train the cells on these vectors and fill them. Invalid data keeps the old index."""
+    def build(self, ids: ArrayLike, vectors: ArrayLike, *, n_threads: int = 1) -> None:
+        """Train the cells on these vectors and fill them. Invalid data keeps the old index.
+
+        `n_threads` threads share the comparisons of vectors with centroids. The cells are the same
+        for every number of threads.
+        """
+        check_threads(n_threads)
         store = VectorStore(self.dim, self.metric)
         store.add_batch(ids, vectors)  # validates everything; normalises for cosine
         X, n = store.vectors, len(store)
@@ -184,13 +189,15 @@ class IVFIndex(Index):
         if train_size < nlist:
             raise ValueError(f"train_size must be at least nlist = {nlist}, got {train_size}")
 
-        result = kmeans(X, nlist, sample_size=min(train_size, n), seed=self._seed)
+        result = kmeans(
+            X, nlist, sample_size=min(train_size, n), seed=self._seed, n_threads=n_threads
+        )
         centroids = normalize(result.centroids) if self.metric == "cosine" else result.centroids
         c_sq_norms = squared_norms(centroids)
         if self.metric == "l2":
             labels = result.labels  # k-means already assigned every vector by L2
         else:
-            labels = _nearest_cells(X, centroids, c_sq_norms, self.metric)
+            labels = _nearest_cells(X, centroids, c_sq_norms, self.metric, n_threads)
 
         # Nothing above changed self: swap everything in at once.
         self._store, self._centroids, self._c_sq_norms = store, centroids, c_sq_norms
@@ -308,11 +315,12 @@ class IVFIndex(Index):
         *,
         nprobe: int | None = None,
         allowed: RowFilter | None = None,
+        n_threads: int = 1,
     ) -> tuple[np.ndarray, np.ndarray]:
         """ids (Q, k) and distances (Q, k), best first, padded with -1 / +inf.
 
-        Ranking the cells is one matrix multiply for the whole batch (`probe`). Scanning is
-        one query at a time, because each query scans its own set of cells.
+        Ranking the cells is one matrix multiply for a whole chunk of queries (`probe`). Scanning
+        is one query at a time, because each query scans its own set of cells.
         """
         queries, nprobe = self._check_queries(queries, nprobe)
         if isinstance(k, bool) or not isinstance(k, int | np.integer) or k < 0:
@@ -324,20 +332,24 @@ class IVFIndex(Index):
             return ids, dists  # nothing stored yet: every slot is padding
         X, sq_norms, row_to_id = self._store.vectors, self._store.sq_norms, self._store.row_to_id
         order, offsets, _ = lists = self._lists if allowed is None else allowed.lists
-        if allowed is None:
-            probed = self._probe(queries, nprobe, lists)
-        else:
-            enough = max(k, nprobe * len(self) / len(self._centroids))
-            if len(allowed.rows) <= enough:
-                return scan(self._store, queries, k, allowed)
-            probed = self._probe_until(queries, nprobe, lists, enough)
-        for i, (query, cells) in enumerate(zip(queries, probed, strict=True)):
-            rows = np.concatenate([order[offsets[c] : offsets[c + 1]] for c in cells.tolist()])
-            rows.sort()  # ascending rows: ties go to the lower row, as in FlatIndex
-            d = store_distances(query[None, :], X[rows], sq_norms[rows], self.metric)[0]
-            best, best_d = topk(d, k)
-            ids[i, : len(best)] = row_to_id[rows[best]]
-            dists[i, : len(best)] = best_d
+        enough = max(k, nprobe * len(self) / len(self._centroids))
+        if allowed is not None and len(allowed.rows) <= enough:
+            return scan(self._store, queries, k, allowed, n_threads)
+
+        def search_chunk(start: int, stop: int) -> None:
+            if allowed is None:
+                probed = self._probe(queries[start:stop], nprobe, lists)
+            else:
+                probed = self._probe_until(queries[start:stop], nprobe, lists, enough)
+            for i, cells in enumerate(probed, start):
+                rows = np.concatenate([order[offsets[c] : offsets[c + 1]] for c in cells.tolist()])
+                rows.sort()  # ascending rows: ties go to the lower row, as in FlatIndex
+                d = store_distances(queries[i : i + 1], X[rows], sq_norms[rows], self.metric)[0]
+                best, best_d = topk(d, k)
+                ids[i, : len(best)] = row_to_id[rows[best]]
+                dists[i, : len(best)] = best_d
+
+        run_chunks(search_chunk, len(queries), CHUNK_QUERIES, n_threads)
         return ids, dists
 
     def probe(self, queries: ArrayLike, nprobe: int | None = None) -> np.ndarray:
@@ -368,27 +380,34 @@ class IVFIndex(Index):
         return [cells[:count] for cells, count in zip(ranked, counts.tolist(), strict=True)]
 
     def _probe(self, queries: np.ndarray, nprobe: int, lists: Lists) -> np.ndarray:
-        """`probe` without the checks: one (chunk, nlist) distance matrix + top-k per chunk."""
-        nlist = len(self._centroids)
-        chunk = max(1, _CHUNK_BYTES // (12 * nlist))
-        parts = []
-        for start in range(0, max(len(queries), 1), chunk):
+        """`probe` without the checks: one (chunk, nlist) distance matrix + top-k per chunk.
+
+        The same chunks as in search_batch, so that both rank the cells by the same numbers.
+        """
+        count = min(nprobe, len(self._centroids))
+        probed = np.empty((len(queries), count), dtype=np.int64)
+
+        def rank_chunk(start: int, stop: int) -> None:
             d = store_distances(
-                queries[start : start + chunk], self._centroids, self._c_sq_norms, self.metric
+                queries[start:stop], self._centroids, self._c_sq_norms, self.metric
             )
             if len(lists.empty):
                 d[:, lists.empty] = np.inf  # ranked last: a probe there finds nothing
-            parts.append(topk(d, min(nprobe, nlist))[0])
-        return np.concatenate(parts)
+            probed[start:stop] = topk(d, count)[0]
+
+        run_chunks(rank_chunk, len(queries), CHUNK_QUERIES)
+        return probed
 
 
 def _nearest_cells(
-    X: np.ndarray, centroids: np.ndarray, c_sq_norms: np.ndarray, metric: str
+    X: np.ndarray, centroids: np.ndarray, c_sq_norms: np.ndarray, metric: str, n_threads: int = 1
 ) -> np.ndarray:
     """Cell of every row: the centroid with the smallest distance (ties: lower cell)."""
-    chunk = max(1, _CHUNK_BYTES // (4 * len(centroids)))
     labels = np.empty(len(X), dtype=np.int64)
-    for start in range(0, len(X), chunk):
-        d = store_distances(X[start : start + chunk], centroids, c_sq_norms, metric)
-        labels[start : start + chunk] = d.argmin(axis=1)
+
+    def label_chunk(start: int, stop: int) -> None:
+        d = store_distances(X[start:stop], centroids, c_sq_norms, metric)
+        labels[start:stop] = d.argmin(axis=1)
+
+    run_chunks(label_chunk, len(X), chunk_rows(len(centroids)), n_threads)
     return labels

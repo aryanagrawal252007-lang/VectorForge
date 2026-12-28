@@ -4,6 +4,7 @@ The CLI, the REST API and the RAG app talk only to `VectorForge`, never to an in
 so switching from brute force to an approximate index is one string: `index="hnsw"`.
 """
 
+import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple, Self
@@ -49,12 +50,19 @@ class VectorForge:
 
     Complexity: whatever the index costs, plus O(k) per search to build the hits. A filter that
     was not used since the last change costs O(N) once (Index.allow, MetadataStore.ids_where).
+
+    Threads: any number of threads may search and read metadata at the same time, also while one
+    of them saves. None of that may run during an insert, a delete or a compact, and nothing may
+    use a collection before load has returned it: such a search could see half of the change.
+    Nothing here checks this; whoever changes a collection that others are searching has to put a
+    lock around both.
     """
 
     def __init__(self, index: Index) -> None:
         self._index = index
         self._metadata = MetadataStore()
         self._filters: dict[tuple, RowFilter] = {}  # the last ones used, newest last
+        self._filters_lock = threading.Lock()  # held while that dict is looked at or changed
 
     @classmethod
     def create(cls, dim: int, metric: str = "l2", index: str = "flat") -> Self:
@@ -155,16 +163,24 @@ class VectorForge:
         return self._metadata.get(vector_id)
 
     def _filter(self, where: Mapping[str, Any] | None) -> RowFilter | None:
-        """The filter for `where`: the one made last time, if nothing has changed since."""
+        """The filter for `where`: the one made last time, if nothing has changed since.
+
+        A new filter is made without holding the lock, so searches whose filter is ready do not
+        wait for it. Two threads that need the same new filter at the same time both make it:
+        wasted time, but the same filter.
+        """
         if where is None or where == {}:  # no conditions: everything passes
             return None
         key = compile_filter(where)
-        allowed = self._filters.pop(key, None)
+        with self._filters_lock:
+            allowed = self._filters.get(key)
         if allowed is None or not self._index.accepts(allowed):
             allowed = self._index.allow(self._metadata.ids_where(where))
-        self._filters[key] = allowed
-        if len(self._filters) > _KEPT_FILTERS:
-            del self._filters[next(iter(self._filters))]  # the one not used for longest
+        with self._filters_lock:
+            self._filters.pop(key, None)
+            self._filters[key] = allowed  # at the end: the one used last
+            if len(self._filters) > _KEPT_FILTERS:
+                del self._filters[next(iter(self._filters))]  # the one not used for longest
         return allowed
 
     def search(

@@ -16,7 +16,12 @@ vectors (IVF does this in step 13).
 Complexity, N points (or a training sample of m), k centroids, D dimensions:
     k-means++ seeding   O(NkD x trials): k passes; greedy scores 2 + ln k candidates per pass
     one iteration       O(NkD) assign (one BLAS multiply per chunk) + O(N log N + ND) update
-    memory              (chunk x k) distances (~256 MiB) + k x D centroids + O(N) labels
+    memory              (chunk x k) distances per thread + k x D centroids + O(N) labels
+
+Threads: only the assignment is split over them. Each chunk writes the labels and distances of its
+own rows, and nothing is added up inside a thread. The sums (inertia, new centroids) are made
+afterwards by one thread, always in the same order. That matters because float sums depend on the
+order: (1e8 + 1) - 1e8 is 0 in float32, and (1e8 - 1e8) + 1 is 1.
 """
 
 import math
@@ -26,9 +31,13 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from vectorforge.metrics import squared_euclidean, squared_norms
+from vectorforge.threads import check_threads, run_chunks
 
 INITS = ("greedy-k-means++", "k-means++", "random")
-_CHUNK_BYTES = 256 * 2**20  # (chunk, k) float32 distances per chunk in `assign`
+# Rows per chunk in `assign`: 100K x 316 takes 110 ms in chunks of 2,048 and 197 ms in one piece,
+# which does not fit into the processor's cache. Fewer if their distances need too much memory.
+CHUNK_ROWS = 2048
+_CHUNK_BYTES = 64 * 2**20  # (chunk, k) float32 distances, per thread
 
 
 @dataclass
@@ -50,24 +59,34 @@ def _as_data(X: ArrayLike) -> np.ndarray:
     return X
 
 
-def assign(X: ArrayLike, centroids: ArrayLike) -> tuple[np.ndarray, np.ndarray]:
+def assign(
+    X: ArrayLike, centroids: ArrayLike, n_threads: int = 1
+) -> tuple[np.ndarray, np.ndarray]:
     """Nearest centroid of every row: labels (N,) int64 and squared distances (N,) float32.
 
     The (N, k) distance matrix is never built whole (1M x 1024 floats = 4 GB): rows go in
-    chunks of ~256 MiB. Ties go to the lower centroid index (argmin returns the first).
+    chunks, shared by n_threads threads. Ties go to the lower centroid index (argmin returns the
+    first).
     """
     X = np.asarray(X, dtype=np.float32)
     centroids = np.asarray(centroids, dtype=np.float32)
     c_sq = squared_norms(centroids)  # computed once, reused by every chunk
-    chunk = max(1, _CHUNK_BYTES // (4 * len(centroids)))
     labels = np.empty(len(X), dtype=np.int64)
     sq_dists = np.empty(len(X), dtype=np.float32)
-    for start in range(0, len(X), chunk):
-        d = squared_euclidean(X[start : start + chunk], centroids, x_sq_norms=c_sq)
+
+    def assign_chunk(start: int, stop: int) -> None:
+        d = squared_euclidean(X[start:stop], centroids, x_sq_norms=c_sq)
         best = d.argmin(axis=1)
-        labels[start : start + chunk] = best
-        sq_dists[start : start + chunk] = np.take_along_axis(d, best[:, None], axis=1)[:, 0]
+        labels[start:stop] = best
+        sq_dists[start:stop] = np.take_along_axis(d, best[:, None], axis=1)[:, 0]
+
+    run_chunks(assign_chunk, len(X), chunk_rows(len(centroids)), n_threads)
     return labels, sq_dists
+
+
+def chunk_rows(k: int) -> int:
+    """Rows to compare with k centroids at a time."""
+    return min(CHUNK_ROWS, max(1, _CHUNK_BYTES // (4 * k)))
 
 
 def random_init(X: np.ndarray, k: int, rng: np.random.Generator) -> np.ndarray:
@@ -161,6 +180,7 @@ def kmeans(
     tol: float = 1e-4,
     sample_size: int | None = None,
     seed: int = 0,
+    n_threads: int = 1,
 ) -> KMeansResult:
     """Cluster the rows of X into k groups.
 
@@ -171,6 +191,9 @@ def kmeans(
     many randomly chosen rows (a centroid is a mean, and a mean of a few hundred points is
     already accurate), then every row of X is assigned once at the end; `labels` and
     `inertia` always cover all of X.
+
+    `n_threads` threads share every assignment, not the seeding and not the update. The result is
+    the same, bit for bit, for every number of threads.
     """
     X = _as_data(X)
     n = len(X)
@@ -183,6 +206,7 @@ def kmeans(
     if sample_size is not None and not k <= sample_size:
         raise ValueError(f"sample_size must be at least k = {k}, got {sample_size}")
 
+    check_threads(n_threads)
     rng = np.random.default_rng(seed)
     sampled = sample_size is not None and sample_size < n
     train = X[np.sort(rng.choice(n, size=sample_size, replace=False))] if sampled else X
@@ -192,14 +216,14 @@ def kmeans(
     else:
         trials = greedy_trials(k) if init == "greedy-k-means++" else 1
         centroids = kmeans_plusplus(train, k, rng, n_trials=trials)
-    labels, sq_dists = assign(train, centroids)
+    labels, sq_dists = assign(train, centroids, n_threads)
     history = [float(sq_dists.sum(dtype=np.float64))]
     converged = False
     n_iter = 0
     while n_iter < max_iter:
         n_iter += 1
         centroids = update_centroids(train, labels, sq_dists, k)
-        new_labels, sq_dists = assign(train, centroids)
+        new_labels, sq_dists = assign(train, centroids, n_threads)
         history.append(float(sq_dists.sum(dtype=np.float64)))
         changed = bool((new_labels != labels).any())
         labels = new_labels
@@ -208,7 +232,7 @@ def kmeans(
             break
 
     if sampled:
-        labels, sq_dists = assign(X, centroids)  # one pass over all N points
+        labels, sq_dists = assign(X, centroids, n_threads)  # one pass over all N points
     return KMeansResult(
         centroids=centroids,
         labels=labels,

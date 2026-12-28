@@ -45,7 +45,11 @@ class Seen(NamedTuple):
 
     Every walk gets a new number. marks[node] is the number of the last walk that saw the node,
     so "visited" means marks[node] == this walk's number, and starting a walk costs O(1)
-    instead of O(N). 4 bytes per node. Two walks must not share one Seen at the same time.
+    instead of O(N). 4 bytes per node.
+
+    Two walks must not share one Seen at the same time. Example: walk 7 marks node A. Walk 8 then
+    marks A too. Walk 7 gets to A by another link, sees an 8, takes A for new and may return it
+    twice. So every thread borrows its own (HNSWIndex._borrow_marks).
     """
 
     marks: np.ndarray  # (capacity,) int32
@@ -396,7 +400,7 @@ def _link_if_free(graph: GraphArrays, e: int, node: int, layer: int) -> None:
 # --- searching ---------------------------------------------------------------------------
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def search_rows(
     space: Space, graph: GraphArrays, seen: Seen,
     queries: np.ndarray, k: int, ef: int, entry_point: int, top: int, allowed: np.ndarray,
@@ -406,6 +410,10 @@ def search_rows(
 
     Writes the k nearest into rows[i] and dists[i]; places it cannot fill keep what they held.
     queries must be unit length for cosine. `allowed` is empty for a search without a filter.
+
+    nogil: gives Python's global lock back while it runs, so that searches on several threads
+    really run at the same time. It is safe because the arguments are arrays: this reads vectors
+    and graph, and writes only to `seen`, `rows` and `dists`, which no other thread may use.
     """
     for i in range(len(queries)):
         query = queries[i]

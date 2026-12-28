@@ -1271,3 +1271,32 @@ browser open but idle. Its last column repeats rows of Result 1, and at 100K the
 **Limits.** One seed and one synthetic dataset, whose clusters are well separated. That affects Result 2 (the
 size of a cluster sets how far the walk must go) and makes Result 3 harder than real text may be. Filters have
 one condition. With 10 clusters only 24 of the 300 queries lie in a cluster that passes.
+
+## E12. Searching with several threads (step 23)
+
+**Question.** How many more queries per second do 2, 4 and 8 threads answer, for each index? What happens to the
+time of a single query meanwhile? How much faster does k-means get when its assignment step is split? Do our
+threads or OpenBLAS's own threads serve brute force better, and what if both are on?
+
+**Predictions** (written before any threading code; a batch of 1,000 queries at 100K, against 1 thread):
+
+1. HNSW answers at least 3.5 times as many queries with 4 threads, and 4 to 5 times as many with 8.
+2. Brute force gains 2 to 3 times with 4 threads and at most 3.5 times with 8, because every thread has to read
+   all the vectors from memory.
+3. IVF gains at most 2 times with 4 threads and no more with 8: its loop over the queries is Python, which only
+   one thread can run at a time.
+4. Ids and distances are the same, bit for bit, for every number of threads.
+5. No single query gets faster. With 8 threads searching at once, one query takes at least 1.5 times as long as
+   when it is alone, for every index.
+6. Amdahl's law, with the share that cannot be split measured on 1 thread, predicts the k-means time within 20%
+   at 4 threads. At 8 it promises at least 25% too much: it assumes that all cores are equal, and this
+   processor has 4 fast ones.
+7. Building IVF gets at most 2 times faster with 4 threads, because choosing the first centroids is not split.
+8. For brute force our threads are at least as fast as the same number of OpenBLAS threads, since they also
+   split the top-k. Both at once (4 x 4) is slower than ours alone.
+
+1 and 2 were informed by a small test on this laptop: 8 equal jobs in compiled code without the GIL ran 4.0
+times faster with 4 threads and 4.7 times with 8, and 8 matrix multiplies 2.8 and 3.3 times. 3 to 8 are blind.
+
+**Results.** Not measured yet: only a quick trial of the script on 2K vectors was run. `python benchmarks/bench_threads.py`
+(about 2 min) writes them.

@@ -6,16 +6,17 @@ from typing import Self
 import numpy as np
 from numpy.typing import ArrayLike
 
-from vectorforge.indexes.base import MISSING_ID, Index, pad_results
+from vectorforge.indexes.base import CHUNK_QUERIES, MISSING_ID, Index
 from vectorforge.metrics import dot_product, normalize, squared_euclidean
 from vectorforge.persistence import load_folder, rebuilding, save_folder
 from vectorforge.store import RowFilter, VectorStore
+from vectorforge.threads import run_chunks
 from vectorforge.topk import topk
 
 # search_batch works on chunks of queries: each needs a (chunk, N) float32 distance matrix
 # (4 B per score) plus argpartition's (chunk, N) int64 indices (8 B per score).
 _BYTES_PER_SCORE = 12
-_CHUNK_BYTES = 256 * 2**20  # ~256 MiB of working memory per chunk
+_CHUNK_BYTES = 64 * 2**20  # at most this much per chunk, and every thread works on one chunk
 # Copying a row into a new matrix takes as long as scoring it for about 3 queries (100K x 128).
 _COPY_COST = 3
 
@@ -31,7 +32,7 @@ class FlatIndex(Index):
     Complexity:
         build, add          O(ND)
         search              O(ND) for distances (one BLAS call) + O(N + k log k) for top-k
-        search_batch of Q   O(QND), in chunks of queries so working memory stays ~256 MiB
+        search_batch of Q   O(QND), in chunks of queries: at most ~64 MiB more per thread
         with a filter       m rows pass: O(mD) to copy them + O(QmD), or O(QND) if most pass
         delete of B         O(B + tombstones); N above counts dead rows too, until compact, O(ND)
         memory              the store: N x D x 4 B + 12 B per vector + ~100 B per id (dict)
@@ -115,18 +116,21 @@ class FlatIndex(Index):
         k: int,
         *,
         allowed: RowFilter | None = None,
+        n_threads: int = 1,
         chunk_size: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """The k nearest neighbours of each query: ids (Q, k) and distances (Q, k), best first.
 
-        Queries are processed `chunk_size` at a time (default: as many as fit in ~256 MiB),
-        each chunk as one matrix multiply followed by one top-k over its rows.
+        Queries are processed `chunk_size` at a time (default: CHUNK_QUERIES, or as many as fit in
+        ~64 MiB), each chunk as one matrix multiply followed by one top-k over its rows.
         """
         queries = np.asarray(queries, dtype=np.float32)
         if queries.ndim != 2:
             raise ValueError(f"queries must have shape (Q, D), got {queries.shape}")
+        if queries.shape[1] != self.dim:
+            raise ValueError(f"dimension mismatch: {queries.shape[1]} vs {self.dim}")
         self._check_filter(allowed)
-        return scan(self._store, queries, k, allowed, chunk_size)
+        return scan(self._store, queries, k, allowed, n_threads, chunk_size)
 
 
 def scan(
@@ -134,6 +138,7 @@ def scan(
     queries: np.ndarray,
     k: int,
     allowed: RowFilter | None = None,
+    n_threads: int = 1,
     chunk_size: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Exact search over a store's live rows, or over the rows that pass a filter.
@@ -145,6 +150,8 @@ def scan(
     +inf. One copy serves all queries. So with m of N rows passing and Q queries, copying wins
     if m x (Q + 3) < N x Q: below ~25% for one query, almost always for a large batch.
     """
+    if isinstance(k, bool) or not isinstance(k, int | np.integer) or k < 0:
+        raise ValueError(f"k must be a non-negative integer, got {k!r}")
     X, sq_norms, row_to_id = store.vectors, store.sq_norms, store.row_to_id
     n, out = store.n_rows, store.dead_rows
     if allowed is not None:
@@ -155,19 +162,22 @@ def scan(
             out = np.flatnonzero(~allowed.mask)  # dead rows are among them
             row_to_id = np.where(allowed.mask, row_to_id, MISSING_ID)
     if chunk_size is None:
-        chunk_size = max(1, _CHUNK_BYTES // (_BYTES_PER_SCORE * max(n, 1)))
-    ids_parts, dist_parts = [], []
-    # max(Q, 1): with zero queries the loop still runs once (on an empty chunk), so the
-    # result has the right (0, k) shape and a bad k is still rejected by topk.
-    for start in range(0, max(len(queries), 1), chunk_size):
-        dists = store_distances(queries[start : start + chunk_size], X, sq_norms, store.metric)
+        chunk_size = min(CHUNK_QUERIES, max(1, _CHUNK_BYTES // (_BYTES_PER_SCORE * max(n, 1))))
+    # Where a query has fewer than k results, the places that are left stay as padding.
+    ids = np.full((len(queries), k), MISSING_ID, dtype=np.int64)
+    dists = np.full((len(queries), k), np.inf, dtype=np.float32)
+
+    def search_chunk(start: int, stop: int) -> None:
+        d = store_distances(queries[start:stop], X, sq_norms, store.metric)
         # At +inf a row loses to every row that may be returned. If there are too few of those,
         # its id (-1) and distance (+inf) are exactly the usual padding.
-        dists[:, out] = np.inf
-        rows, best = topk(dists, k)
-        ids_parts.append(row_to_id[rows])  # rows -> the user's ids
-        dist_parts.append(best)
-    return pad_results(np.concatenate(ids_parts), np.concatenate(dist_parts), k)
+        d[:, out] = np.inf
+        rows, best = topk(d, k)
+        ids[start:stop, : rows.shape[1]] = row_to_id[rows]  # rows -> the user's ids
+        dists[start:stop, : rows.shape[1]] = best
+
+    run_chunks(search_chunk, len(queries), chunk_size, n_threads)
+    return ids, dists
 
 
 def store_distances(

@@ -17,6 +17,7 @@ Rules for comparing, which SQLite alone would not give (see `_typed`):
 
 import math
 import sqlite3
+import threading
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from typing import Any, Self
@@ -133,6 +134,12 @@ class MetadataStore:
         ids_where          O(log(Np) + m) per condition. In practice fetching the ids into Python
                            is what costs: ~0.2 us each
         memory             ~47 B per key of each vector (short texts)
+
+    Threads: the methods that only read may run at the same time. They take turns with a lock,
+    because Python's sqlite3 keeps one prepared statement per SQL text. Two threads that ask
+    "rank < ?" with different numbers would share it, and one could put its number in before the
+    other one's query has run: a wrong answer without an error. Changes need a lock around the
+    whole collection, which is not made here.
     """
 
     def __init__(self) -> None:
@@ -143,11 +150,12 @@ class MetadataStore:
 
     @staticmethod
     def _connect() -> sqlite3.Connection:
-        # SQLite itself lets threads take turns; Python's check would forbid even that.
+        # Python's check would forbid every other thread, also one that waits for its turn.
         return sqlite3.connect(":memory:", check_same_thread=False)
 
     def _set_up(self) -> None:
-        """Settings that belong to the open database, not to the saved bytes."""
+        """What belongs to the open database, not to the saved bytes."""
+        self._lock = threading.Lock()  # held by every method that reads, until it has all rows
         # Overwrite deleted rows with zeros. Otherwise their text would stay in memory and in
         # every saved file until something else happened to use the place.
         self._db.execute("PRAGMA secure_delete = ON")
@@ -191,13 +199,15 @@ class MetadataStore:
 
     def __len__(self) -> int:
         """Number of vectors that have metadata."""
-        return self._db.execute("SELECT COUNT(DISTINCT id) FROM items").fetchone()[0]
+        with self._lock:
+            return self._db.execute("SELECT COUNT(DISTINCT id) FROM items").fetchone()[0]
 
     def get(self, vector_id: int) -> dict[str, str | int | float | bool]:
         """The metadata of one id, keys in alphabetical order; {} if it has none."""
-        found = self._db.execute(
-            "SELECT key, type, value FROM items WHERE id = ? ORDER BY key", (int(vector_id),)
-        )
+        with self._lock:
+            found = self._db.execute(
+                "SELECT key, type, value FROM items WHERE id = ? ORDER BY key", (int(vector_id),)
+            ).fetchall()
         return {key: bool(value) if type_ == "bool" else value for key, type_, value in found}
 
     def ids(self) -> np.ndarray:
@@ -209,14 +219,16 @@ class MetadataStore:
         return self._fetch(*compile_filter(where))
 
     def _fetch(self, sql: str, params: tuple) -> np.ndarray:
-        return np.fromiter((row[0] for row in self._db.execute(sql, params)), dtype=np.int64)
+        with self._lock:
+            return np.fromiter((row[0] for row in self._db.execute(sql, params)), dtype=np.int64)
 
     # --- saving and loading ------------------------------------------------------------
 
     def to_bytes(self) -> np.ndarray:
         """The whole database as SQLite would write it to a file, as uint8: it is saved like the
         index's other arrays, so the same crash-safe steps protect it (vectorforge.persistence)."""
-        return np.frombuffer(self._db.serialize(), dtype=np.uint8)
+        with self._lock:
+            return np.frombuffer(self._db.serialize(), dtype=np.uint8)
 
     @classmethod
     def from_bytes(cls, data: np.ndarray) -> Self:
