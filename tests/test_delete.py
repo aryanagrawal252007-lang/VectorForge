@@ -443,7 +443,7 @@ def test_loading_tombstones_and_going_on(tmp_path, kind, mmap):
     index.save(tmp_path / "idx")
     saved = {f.name: f.read_bytes() for f in (tmp_path / "idx").iterdir()}
     header = json.loads(saved[HEADER])
-    assert (header["version"], header["count"], header["rows"]) == (2, len(LEFT), N)
+    assert (header["version"], header["count"], header["rows"]) == (3, len(LEFT), N)
     loaded = load(index, tmp_path / "idx", mmap=mmap)
     for each in (index, loaded):
         each.delete(IDS[LEFT[:30]], auto_compact=False)
@@ -480,7 +480,7 @@ def test_version_1_files_still_load(tmp_path, kind):
     assert_same(loaded.search_batch(QUERIES, 10), index.search_batch(QUERIES, 10))
     loaded.delete(IDS[GONE])
     loaded.save(tmp_path / "idx")
-    assert json.loads((tmp_path / "idx" / HEADER).read_text())["version"] == 2
+    assert json.loads((tmp_path / "idx" / HEADER).read_text())["version"] == 3
 
 
 def test_files_that_disagree_about_what_is_deleted(tmp_path):

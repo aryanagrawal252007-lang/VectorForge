@@ -1113,3 +1113,161 @@ HNSW's recall and the whole of Result 4 came out the same in both runs.
 (Result 4), so the crossing lines in the plot mean "about equal". One synthetic dataset with well-separated
 clusters. One delete from a full index, not many rounds of deletes and inserts. HNSW's `ef_search` is the
 default; Result 2 shows that it matters most for queries far from any stored vector.
+
+## E11. Filtering by metadata: inside the HNSW walk, after it, or by brute force (step 22)
+
+**Question.** When only some vectors may be returned, how do recall and time change with the filter's
+selectivity (the share of vectors that pass), for filtering inside the HNSW walk, filtering its results
+afterwards (post-filtering), and brute force on what passes? Where should HNSW switch to brute force? What
+does making the filter itself cost?
+
+**Predictions** (written before any filtering code; "random" means that passing has nothing to do with where
+a vector is):
+
+1. A walk needs about 20 x ef / s distances to find ef vectors that pass at selectivity s, and brute force
+   needs s x N. So with ef = 50 they take the same time at s = sqrt(20 x ef / N): **10% at 100K and 32% at
+   10K**. Below that brute force is faster.
+2. At 100K and 1% the walk is at least 10 times slower than brute force on the 1,000 vectors that pass.
+3. With random filters, the walk's recall at 50% and 10% is at least as high as without a filter, because it
+   looks at more of the graph.
+4. Post-filtering that fetches more until it has k results is faster than the walk at 10%, because it stops
+   as soon as it has k and not ef vectors that pass, and its recall is lower for the same reason.
+5. When the filter excludes the query's own cluster, the walk loses at least 10 points of recall at 50%,
+   compared with a random filter of the same selectivity.
+6. IVF, scanning as many passing vectors as it scans without a filter, keeps a recall at least as high as
+   without one at every selectivity, and takes at most twice as long.
+7. For HNSW at 100K, a filter used once costs more to make (SQLite, then the mask) than the search it is for,
+   at every selectivity from 0.1% up.
+
+1, 2 and 7 were informed by a test of SQLite and of brute force on 100K vectors (1%: 0.23 ms for the query,
+0.26 ms for the mask, 0.04 ms to score what passes). No filtered walk had been timed. 3 to 6 are blind.
+
+**Setup.** Clustered data (100 clusters), D = 128, seed 0, k = 10, 300 queries one at a time, one thread,
+default settings (HNSW: ef_search 50; IVF: nprobe 8). The true answers come from an index that holds only
+the vectors that pass.
+
+- *Filtered walk:* HNSW with its switch to brute force turned off. *HNSW, as it is:* with the switch.
+- *Post-filtering:* a normal HNSW search, filtered afterwards, with every advantage: it is compiled, it is
+  told the selectivity s, it fetches max(50, k / s) results at first and then doubles until k of them pass.
+- *Random filters:* passing has nothing to do with where a vector is. *Cluster filters:* only 50, 10 or 1 of
+  the 100 clusters pass, so many queries lie in a cluster that does not.
+- Making the filter is not part of the search times. Result 4 has it, and the total.
+
+**Command.** `python benchmarks/bench_filter.py` (about 100 s; only Result 4: `--cost`, 41 s) →
+`benchmarks/results/filter.csv`, `filter_cost.csv`, `filter_tradeoff.csv`, `benchmarks/plots/filter.png`.
+
+**Result 1: random filters, 100K** (recall@10 and ms per query):
+
+| pass | filtered walk | brute force on what passes | HNSW, as it is | post-filtering | IVF |
+|---:|---:|---:|---:|---:|---:|
+| no filter | | | 0.951, 0.08 | | 1.000, 0.36 |
+| 100% | 0.951, 0.10 | 1.000, 2.86 | 0.951, 0.10 | 0.951, 0.07 | 1.000, 0.42 |
+| 50% | 0.986, 0.14 | 1.000, 3.27 | 0.986, 0.14 | 0.938, 0.07 | 1.000, 0.38 |
+| 10% | 0.999, 0.27 | 1.000, 0.94 | 0.999, 0.27 | 0.986, 0.15 | 1.000, 0.34 |
+| 1% | 0.996, 3.86 | 1.000, 0.12 | 1.000, 0.13 | 0.986, 1.36 | 1.000, 0.13 |
+| 0.1% | 1.000, 22.3 | 1.000, 0.03 | 1.000, 0.03 | 0.989, 14.9 | 1.000, 0.03 |
+
+At 10K every recall is at least 0.994. No method returned fewer than 10 results in any row, at either size.
+
+![Time and recall by selectivity, and the cost of a filter](benchmarks/plots/filter.png)
+
+**Result 2: where the walk and brute force take the same time**
+
+| N | predicted | measured, this run | first run | c in m^2 = c x ef x N | the switch in the code (c = 6) |
+|---:|---:|---:|---:|---:|---:|
+| 10K | 32% | 16.3% | 16.5% | 5.3 and 5.5 | 17.3% |
+| 100K | 10% | 5.4% | 5.6% | 5.8 and 6.4 | 5.5% |
+
+The prediction means c = 20. Counting the distances (a separate check, not part of the script) shows two
+errors in it that partly cancel:
+
+- *The walk meets far fewer nodes than 20 x ef / s.* At 100K and 10% it computes 1,105 distances, not 10,000.
+  The query's own cluster has 1,000 vectors, so 100 of them pass, and that is enough for ef = 50. Around 5%
+  this stops: 1,720 distances at 5%, 5,289 at 3%, 17,157 at 1%.
+- *At 100K each of them costs more.* At 5% the walk takes 0.25 us per distance and brute force 0.07 us. At 10K
+  both take about 0.08 us.
+
+So it is partly luck that one constant fits both sizes. It has to be measured again on real data.
+
+**Result 3: cluster filters, 100K** (recall@10 and ms, only the queries whose own cluster does not pass):
+
+| clusters that pass | filtered walk | brute force on what passes | HNSW, as it is | post-filtering | IVF |
+|---:|---:|---:|---:|---:|---:|
+| 50 | 0.708, 0.53 | 1.000, 3.30 | 0.708, 0.56 | 0.905, 1.73 | 0.929, 0.39 |
+| 10 | 0.752, 1.63 | 1.000, 0.93 | 0.752, 1.59 | 0.822, 4.10 | 0.976, 0.32 |
+| 1 | 0.895, 8.82 | 1.000, 0.11 | 1.000, 0.12 | 0.872, 26.4 | 1.000, 0.12 |
+
+Queries whose own cluster passes are easy: 0.96 or more for HNSW and 1.000 for IVF. At 10K the walk's recall
+stays at 0.97 or more for the others too.
+
+**Result 4: what the filter costs, 100K** (ms; one condition on one key, HNSW through the engine; the same 300
+queries as in Result 1, each asked once, mean):
+
+| pass | SQLite | mask | mask for IVF | used once: filter + search | the same filter again: search only | the index without the engine |
+|---:|---:|---:|---:|---:|---:|---:|
+| 100% | 23.2 | 0.59 | 0.88 | 24.2 | 0.118 | 0.104 |
+| 50% | 11.5 | 0.45 | 1.10 | 12.3 | 0.156 | 0.142 |
+| 10% | 2.30 | 0.47 | 0.77 | 3.13 | 0.284 | 0.271 |
+| 1% | 0.24 | 0.30 | 0.41 | 0.73 | 0.142 | 0.135 |
+| 0.1% | 0.03 | 0.30 | 0.40 | 0.39 | 0.042 | 0.030 |
+
+The engine adds about 0.01 ms to a search: it looks up the kept filter and makes the list of hits. Storing the
+metadata of 100K vectors with one key each takes 0.23 s and 5.3 MB.
+
+> **A mistake that was corrected here.** This part first asked one query 100 times in a row and took the median.
+> That gave 0.15 ms at 10% and 0.065 ms at 50%, about half of the walk's time in Result 1, although the engine
+> runs that same walk. A separate check at 10%: the query takes 0.27 ms when it is asked once among the 300, and
+> 0.14 ms when it is repeated, with the same 1,073 distances both times. What it reads (about 0.7 MB) is then
+> still in the processor's cache. Real queries differ, so the larger number is the honest one.
+
+**Result 5: the walk and post-filtering with the same knob, 100K.** Both collect the same number of vectors
+that pass before the best 10 are returned (recall@10 and ms; for cluster filters only the queries whose own
+cluster does not pass):
+
+| filter | method | 10 | 20 | 50 | 100 | 200 |
+|---|---|---:|---:|---:|---:|---:|
+| 50% random | walk | 0.776, 0.06 | 0.914, 0.09 | 0.986, 0.14 | 0.999, 0.20 | 1.000, 0.27 |
+| | post-filtering | 0.938, 0.07 | 0.940, 0.07 | 0.990, 0.15 | 1.000, 0.23 | 1.000, 0.41 |
+| 10% random | walk | 0.974, 0.13 | 0.998, 0.18 | 0.999, 0.27 | 0.999, 0.39 | 0.999, 1.11 |
+| | post-filtering | 0.986, 0.14 | 0.998, 0.23 | 0.999, 0.50 | 0.999, 1.20 | 0.999, 3.02 |
+| 50 clusters | walk | 0.378, 0.42 | 0.511, 0.44 | 0.708, 0.52 | 0.842, 0.64 | 0.918, 0.83 |
+| | post-filtering | 0.905, 1.66 | 0.905, 1.66 | 0.926, 1.80 | 0.950, 1.88 | 0.970, 2.12 |
+| 10 clusters | walk | 0.411, 1.20 | 0.558, 1.34 | 0.752, 1.58 | 0.869, 1.93 | 0.939, 2.49 |
+| | post-filtering | 0.822, 3.99 | 0.849, 4.13 | 0.910, 4.96 | 0.947, 5.92 | 0.976, 7.68 |
+
+**Against the predictions.**
+
+1. *Wrong by a factor of 2.* 16% instead of 32%, and 5.4% instead of 10%. The shape was right: both are about
+   3 times lower at 10 times the size.
+2. *Right.* 32 times slower (3.86 against 0.12 ms).
+3. *Right at 100K:* 0.986 and 0.999, against 0.951 without a filter. At 10K there is nothing to gain: 1.0000
+   and 0.9993, against 1.0000.
+4. *Right.* 0.15 against 0.27 ms, and 0.986 against 0.999. But that compares two settings, not two methods:
+   at the same recall of 0.998 the walk is faster (0.18 against 0.23 ms, Result 5).
+5. *Right at 100K,* by 28 points (0.708 against 0.986). *Wrong at 10K:* 3 points.
+6. *Right for random filters:* 1.000 everywhere, at most 1.2 times the time. *Wrong for cluster filters:* 0.929
+   with 50 clusters and 0.976 with 10, for the queries whose own cluster does not pass.
+7. *Right.* Making the filter takes 4 times as long as the search at 1%, and 200 times at 100%.
+
+**What it shows.**
+
+- With random filters HNSW needs no special care: recall is never lower than without a filter, and the slowest
+  point, around the switch, is about 0.4 ms. Without the switch, 0.1% would take 22 ms instead of 0.03.
+- **HNSW's weak spot is a filter that leaves out the region the query is in.** The first ef vectors that pass
+  are then not the nearest ones. The switch does not notice, because it only counts how many pass: with 10
+  clusters brute force would be exact in 0.93 ms, and the walk takes 1.6 ms for a recall of 0.75. A larger
+  `ef_search` helps (Result 5). IVF is the better choice for such filters.
+- Post-filtering is not a bad method when half of the vectors pass: with random filters the two are about
+  equal there. It falls behind when few pass or the filter leaves out the query's region, where the walk
+  reaches the same recall in about half the time. It also has to know the selectivity.
+- For a filter used once, finding the ids in SQLite is most of the time from 10% up, and the search hardly
+  matters. That is why the engine keeps the last filters.
+
+**The runs.** The first full run led to one change, the constant of the switch (4.5 → 6), and Result 5 was
+added after it. All recalls of the other results are identical in both runs; the times differ by 2% in the
+median, and by up to 24% in single rows. Result 4 was measured again on its own after the correction, with a
+browser open but idle. Its last column repeats rows of Result 1, and at 100K the times agree within 6%.
+
+**Limits.** One seed and one synthetic dataset, whose clusters are well separated. That affects Result 2 (the
+size of a cluster sets how far the walk must go) and makes Result 3 harder than real text may be. Filters have
+one condition. With 10 clusters only 24 of the 300 queries lie in a cluster that passes.

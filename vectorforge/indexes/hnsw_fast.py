@@ -20,6 +20,7 @@ No list comprehensions in compiled functions: with Numba 0.68 on Python 3.14, on
 made the compiler silently drop the function's writes to the graph (DESIGN.md, step 19).
 """
 
+import heapq
 from typing import NamedTuple
 
 import numpy as np
@@ -168,6 +169,43 @@ def walk_layer(
                 place, n = _place(nodes, dists, expanded, n, e, d)
                 nearest_new = min(nearest_new, place)
         i = nearest_new  # go back if a neighbour landed before i
+    return nodes[:n], dists[:n]
+
+
+@njit(cache=True)
+def walk_filtered(
+    query: np.ndarray, q_sq: float, space: Space, graph: GraphArrays, seen: Seen,
+    entry: int, ef: int, allowed: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:  # fmt: skip
+    """hnsw.search_layer with `allowed`, compiled: on layer 0, from one entry point.
+
+    The results are a sorted array as in walk_layer. The nodes to expand need a structure of
+    their own here, since most of them are no results. There can be thousands, so it is a heap.
+    """
+    walk = _next_walk(seen)
+    nodes, dists = np.empty(ef, dtype=np.int64), np.empty(ef, dtype=np.float32)
+    unused, n = np.zeros(ef, dtype=np.bool_), 0  # _place wants marks for expanded nodes
+    seen.marks[entry] = walk
+    d = distance_to(query, q_sq, space, entry)
+    if allowed[entry]:
+        _, n = _place(nodes, dists, unused, n, entry, d)
+    heap = [(d, np.int64(entry))]
+    while len(heap):
+        d, c = heapq.heappop(heap)
+        if n == ef and (d, c) > (dists[n - 1], nodes[n - 1]):
+            break
+        links, counts, row = _slot(graph, c, 0)
+        for j in range(counts[row]):
+            e = np.int64(links[row, j])
+            if seen.marks[e] == walk:
+                continue
+            seen.marks[e] = walk
+            d = distance_to(query, q_sq, space, e)
+            if n == ef and (d, e) > (dists[n - 1], nodes[n - 1]):
+                continue
+            heapq.heappush(heap, (d, e))
+            if allowed[e]:
+                _, n = _place(nodes, dists, unused, n, e, d)
     return nodes[:n], dists[:n]
 
 
@@ -361,13 +399,13 @@ def _link_if_free(graph: GraphArrays, e: int, node: int, layer: int) -> None:
 @njit(cache=True)
 def search_rows(
     space: Space, graph: GraphArrays, seen: Seen,
-    queries: np.ndarray, k: int, ef: int, entry_point: int, top: int,
+    queries: np.ndarray, k: int, ef: int, entry_point: int, top: int, allowed: np.ndarray,
     rows: np.ndarray, dists: np.ndarray,
 ) -> None:  # fmt: skip
     """HNSWIndex._search_rows for every query, in one compiled call.
 
     Writes the k nearest into rows[i] and dists[i]; places it cannot fill keep what they held.
-    queries must be unit length for cosine.
+    queries must be unit length for cosine. `allowed` is empty for a search without a filter.
     """
     for i in range(len(queries)):
         query = queries[i]
@@ -375,7 +413,10 @@ def search_rows(
         entry = np.array([entry_point], dtype=np.int64)
         for layer in range(top, 0, -1):
             entry = walk_layer(query, q_sq, space, graph, seen, entry, 1, layer)[0]
-        found, d = walk_layer(query, q_sq, space, graph, seen, entry, ef, 0)
+        if len(allowed):
+            found, d = walk_filtered(query, q_sq, space, graph, seen, entry[0], ef, allowed)
+        else:
+            found, d = walk_layer(query, q_sq, space, graph, seen, entry, ef, 0)
         n = min(k, len(found))
         rows[i, :n] = found[:n]
         dists[i, :n] = d[:n]

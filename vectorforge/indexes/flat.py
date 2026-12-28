@@ -6,16 +6,18 @@ from typing import Self
 import numpy as np
 from numpy.typing import ArrayLike
 
-from vectorforge.indexes.base import Index, pad_results
+from vectorforge.indexes.base import MISSING_ID, Index, pad_results
 from vectorforge.metrics import dot_product, normalize, squared_euclidean
 from vectorforge.persistence import load_folder, rebuilding, save_folder
-from vectorforge.store import VectorStore
+from vectorforge.store import RowFilter, VectorStore
 from vectorforge.topk import topk
 
 # search_batch works on chunks of queries: each needs a (chunk, N) float32 distance matrix
 # (4 B per score) plus argpartition's (chunk, N) int64 indices (8 B per score).
 _BYTES_PER_SCORE = 12
 _CHUNK_BYTES = 256 * 2**20  # ~256 MiB of working memory per chunk
+# Copying a row into a new matrix takes as long as scoring it for about 3 queries (100K x 128).
+_COPY_COST = 3
 
 
 class FlatIndex(Index):
@@ -30,6 +32,7 @@ class FlatIndex(Index):
         build, add          O(ND)
         search              O(ND) for distances (one BLAS call) + O(N + k log k) for top-k
         search_batch of Q   O(QND), in chunks of queries so working memory stays ~256 MiB
+        with a filter       m rows pass: O(mD) to copy them + O(QmD), or O(QND) if most pass
         delete of B         O(B + tombstones); N above counts dead rows too, until compact, O(ND)
         memory              the store: N x D x 4 B + 12 B per vector + ~100 B per id (dict)
     """
@@ -80,9 +83,9 @@ class FlatIndex(Index):
 
     # --- saving and loading (see Index.save and Index.load) ------------------------------
 
-    def save(self, path: str | Path) -> None:
+    def save(self, path: str | Path, *, metadata: np.ndarray | None = None) -> None:
         header = {"type": "flat", **self._store.saved_header(), "params": {}}
-        save_folder(path, header, self._store.saved_arrays())
+        save_folder(path, header, self._store.saved_arrays(), metadata)
 
     @classmethod
     def load(cls, path: str | Path, *, mmap: bool = False) -> Self:
@@ -96,16 +99,23 @@ class FlatIndex(Index):
 
     # --- searching ---------------------------------------------------------------------
 
-    def search(self, query: ArrayLike, k: int) -> tuple[np.ndarray, np.ndarray]:
+    def search(
+        self, query: ArrayLike, k: int, *, allowed: RowFilter | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
         """The k nearest neighbours of one query: a batch of one, so one code path."""
         query = np.asarray(query, dtype=np.float32)
         if query.ndim != 1:
             raise ValueError(f"query must have shape (D,), got {query.shape}; use search_batch")
-        ids, dists = self.search_batch(query[None, :], k)
+        ids, dists = self.search_batch(query[None, :], k, allowed=allowed)
         return ids[0], dists[0]
 
     def search_batch(
-        self, queries: ArrayLike, k: int, *, chunk_size: int | None = None
+        self,
+        queries: ArrayLike,
+        k: int,
+        *,
+        allowed: RowFilter | None = None,
+        chunk_size: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """The k nearest neighbours of each query: ids (Q, k) and distances (Q, k), best first.
 
@@ -115,23 +125,49 @@ class FlatIndex(Index):
         queries = np.asarray(queries, dtype=np.float32)
         if queries.ndim != 2:
             raise ValueError(f"queries must have shape (Q, D), got {queries.shape}")
-        n = self._store.n_rows
-        if chunk_size is None:
-            chunk_size = max(1, _CHUNK_BYTES // (_BYTES_PER_SCORE * max(n, 1)))
-        ids_parts, dist_parts = [], []
-        # max(Q, 1): with zero queries the loop still runs once (on an empty chunk), so the
-        # result has the right (0, k) shape and a bad k is still rejected by topk.
-        X, sq_norms, dead = self._store.vectors, self._store.sq_norms, self._store.dead_rows
-        for start in range(0, max(len(queries), 1), chunk_size):
-            dists = store_distances(queries[start : start + chunk_size], X, sq_norms, self.metric)
-            # Dead rows are scored with the rest, because skipping them would break up the one
-            # matrix multiply. At +inf they lose to every live row, and if there are too few of
-            # those, a dead row's id (-1) and distance (+inf) are exactly the usual padding.
-            dists[:, dead] = np.inf
-            rows, best = topk(dists, k)
-            ids_parts.append(self._store.row_to_id[rows])  # rows -> the user's ids
-            dist_parts.append(best)
-        return pad_results(np.concatenate(ids_parts), np.concatenate(dist_parts), k)
+        self._check_filter(allowed)
+        return scan(self._store, queries, k, allowed, chunk_size)
+
+
+def scan(
+    store: VectorStore,
+    queries: np.ndarray,
+    k: int,
+    allowed: RowFilter | None = None,
+    chunk_size: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact search over a store's live rows, or over the rows that pass a filter.
+
+    A function of its own because IVF and HNSW use it too, for filters that few vectors pass.
+
+    Two ways to leave rows out. Copy the others into a smaller matrix and score only that; or
+    score every row in one matrix multiply and set the distances of the rows to leave out to
+    +inf. One copy serves all queries. So with m of N rows passing and Q queries, copying wins
+    if m x (Q + 3) < N x Q: below ~25% for one query, almost always for a large batch.
+    """
+    X, sq_norms, row_to_id = store.vectors, store.sq_norms, store.row_to_id
+    n, out = store.n_rows, store.dead_rows
+    if allowed is not None:
+        if len(allowed.rows) * (len(queries) + _COPY_COST) < n * len(queries):
+            rows, out = allowed.rows, out[:0]
+            X, sq_norms, row_to_id, n = X[rows], sq_norms[rows], row_to_id[rows], len(rows)
+        else:
+            out = np.flatnonzero(~allowed.mask)  # dead rows are among them
+            row_to_id = np.where(allowed.mask, row_to_id, MISSING_ID)
+    if chunk_size is None:
+        chunk_size = max(1, _CHUNK_BYTES // (_BYTES_PER_SCORE * max(n, 1)))
+    ids_parts, dist_parts = [], []
+    # max(Q, 1): with zero queries the loop still runs once (on an empty chunk), so the
+    # result has the right (0, k) shape and a bad k is still rejected by topk.
+    for start in range(0, max(len(queries), 1), chunk_size):
+        dists = store_distances(queries[start : start + chunk_size], X, sq_norms, store.metric)
+        # At +inf a row loses to every row that may be returned. If there are too few of those,
+        # its id (-1) and distance (+inf) are exactly the usual padding.
+        dists[:, out] = np.inf
+        rows, best = topk(dists, k)
+        ids_parts.append(row_to_id[rows])  # rows -> the user's ids
+        dist_parts.append(best)
+    return pad_results(np.concatenate(ids_parts), np.concatenate(dist_parts), k)
 
 
 def store_distances(

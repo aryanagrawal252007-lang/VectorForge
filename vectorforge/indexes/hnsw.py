@@ -19,7 +19,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from vectorforge.indexes.base import MISSING_ID, Index
-from vectorforge.indexes.flat import store_distances
+from vectorforge.indexes.flat import scan, store_distances
 from vectorforge.indexes.hnsw_graph import (
     EMPTY,
     LayeredGraph,
@@ -29,9 +29,17 @@ from vectorforge.indexes.hnsw_graph import (
 )
 from vectorforge.metrics import normalize
 from vectorforge.persistence import load_folder, rebuilding, save_folder
-from vectorforge.store import VectorStore
+from vectorforge.store import RowFilter, VectorStore
 
 SELECTIONS = ("heuristic", "simple")
+
+# Brute force replaces the filtered walk when m^2 <= this x ef x N, with m of N vectors passing.
+# A walk has to look at ~ef x N / m nodes to meet ef that pass, and brute force at m, so they
+# take the same time where m^2 is some constant x ef x N. Measured in two runs (E11): 5.3 and 5.5 at
+# 10K, 5.8 and 6.4 at 100K. One synthetic dataset, so measure it again on real data.
+_SCAN_SWITCH = 6
+_NO_FILTER = np.empty(0, dtype=bool)
+_NO_FILTER.flags.writeable = False  # as a RowFilter's mask, or Numba would compile twice
 
 Pair = tuple[float, int]  # (distance, node): the order every comparison in the search uses
 
@@ -67,6 +75,7 @@ def search_layer(
     ef: int,
     layer: int,
     *,
+    allowed: np.ndarray | None = None,
     trace: list[SearchStep] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """The ef nodes nearest to the query that a best-first walk on `layer` finds, nearest first.
@@ -88,9 +97,14 @@ def search_layer(
     in one call, and each joins C and W if W has fewer than ef nodes or it beats the worst.
     With ef = 1 this is greedy search.
 
+    `allowed` (one bool per node) limits what may be returned, not where the walk may go: every
+    node is still a road to others, but only allowed ones join W. So the walk goes on until W
+    holds ef allowed nodes and the nearest candidate is farther than all of them. If a share s
+    of the nodes near the query is allowed, that is about 1 / s times as much work.
+
     Every comparison is on the pair (distance, node), so equal distances go to the lower
     node, as in FlatIndex: results never depend on the order of a neighbour list. The final W
-    is exactly the ef nearest of the visited nodes.
+    is exactly the ef nearest of the visited nodes (that are allowed).
 
     Repeated entry points are dropped; when there are more than ef, the best ef start W.
     Returns node ids (int64) and distances (float32), at most ef of each.
@@ -116,13 +130,15 @@ def search_layer(
     visited = set(entry_ids)
     candidates: list[Pair] = list(zip(_score(distances, entry_ids), entry_ids, strict=True))
     heapq.heapify(candidates)
-    results = [(-d, -node) for d, node in heapq.nsmallest(ef, candidates)]
+    start = [pair for pair in candidates if allowed is None or allowed[pair[1]]]
+    results = [(-d, -node) for d, node in heapq.nsmallest(ef, start)]
     heapq.heapify(results)
 
     while candidates:
         d_c, c = heapq.heappop(candidates)
-        worst = (-results[0][0], -results[0][1])
-        if (d_c, c) > worst:
+        # Without a filter every candidate is a result too until there are ef of them, so the
+        # first test only matters with one.
+        if len(results) == ef and (d_c, c) > (-results[0][0], -results[0][1]):
             if trace is not None:
                 trace.append(SearchStep(c, True, sorted(candidates), _sorted_results(results)))
             break
@@ -130,12 +146,16 @@ def search_layer(
         if new:
             visited.update(new)
             for d_e, e in zip(_score(distances, new), new, strict=True):
-                if len(results) < ef:
-                    heapq.heappush(candidates, (d_e, e))
-                    heapq.heappush(results, (-d_e, -e))
-                elif (d_e, e) < (-results[0][0], -results[0][1]):
-                    heapq.heappush(candidates, (d_e, e))
+                full = len(results) == ef
+                if full and (d_e, e) > (-results[0][0], -results[0][1]):
+                    continue
+                heapq.heappush(candidates, (d_e, e))
+                if allowed is not None and not allowed[e]:
+                    continue
+                if full:
                     heapq.heapreplace(results, (-d_e, -e))  # drop the worst, add e: one sift
+                else:
+                    heapq.heappush(results, (-d_e, -e))
         if trace is not None:
             trace.append(SearchStep(c, False, sorted(candidates), _sorted_results(results)))
 
@@ -221,6 +241,11 @@ class HNSWIndex(Index):
     Search (Algorithm 5): greedy from the entry point down to layer 1, then search_layer on
     layer 0 with ef = max(ef_search, k), and the k nearest of those. ef_search trades recall
     for speed; it can be changed without rebuilding, or passed per call.
+
+    Search with a filter: the walk on layer 0 follows every node but returns only those that pass
+    (search_layer's `allowed`). The fewer pass, the longer it walks, so below a certain number
+    brute force on the ones that pass is faster, and exact (_SCAN_SWITCH: 5.5% of 100K vectors).
+    If a walk ends with fewer than k although k pass, brute force answers that query too.
 
     Delete: a deleted node is taken out of the graph at once, and the lists that lose a link to it
     are repaired (_unlink), so no search walks over dead nodes. compact only renumbers.
@@ -501,7 +526,7 @@ class HNSWIndex(Index):
 
     # --- saving and loading (see Index.save and Index.load) ------------------------------
 
-    def save(self, path: str | Path) -> None:
+    def save(self, path: str | Path, *, metadata: np.ndarray | None = None) -> None:
         """`compiled` is not saved: it depends on the machine, not on the index.
 
         The random generator's state is, so that adding to the loaded index draws the levels
@@ -516,7 +541,8 @@ class HNSWIndex(Index):
         }
         state = {"entry_point": self._graph.entry_point, "rng": self._rng.bit_generator.state}
         header = {"type": "hnsw", **self._store.saved_header(), "params": params, "state": state}
-        save_folder(path, header, self._store.saved_arrays() | self._graph.saved_arrays())
+        arrays = self._store.saved_arrays() | self._graph.saved_arrays()
+        save_folder(path, header, arrays, metadata)
 
     @classmethod
     def load(cls, path: str | Path, *, mmap: bool = False, compiled: bool | None = None) -> Self:
@@ -539,17 +565,27 @@ class HNSWIndex(Index):
     # --- searching ---------------------------------------------------------------------
 
     def search(
-        self, query: ArrayLike, k: int, *, ef_search: int | None = None
+        self,
+        query: ArrayLike,
+        k: int,
+        *,
+        ef_search: int | None = None,
+        allowed: RowFilter | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """The k nearest neighbours of one query that the graph walk finds."""
         query = np.asarray(query, dtype=np.float32)
         if query.ndim != 1:
             raise ValueError(f"query must have shape (D,), got {query.shape}; use search_batch")
-        ids, dists = self.search_batch(query[None, :], k, ef_search=ef_search)
+        ids, dists = self.search_batch(query[None, :], k, ef_search=ef_search, allowed=allowed)
         return ids[0], dists[0]
 
     def search_batch(
-        self, queries: ArrayLike, k: int, *, ef_search: int | None = None
+        self,
+        queries: ArrayLike,
+        k: int,
+        *,
+        ef_search: int | None = None,
+        allowed: RowFilter | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """ids (Q, k) and distances (Q, k), best first, padded with -1 / +inf.
 
@@ -563,11 +599,35 @@ class HNSWIndex(Index):
         _check_int("ef_search", ef, 1)
         if isinstance(k, bool) or not isinstance(k, int | np.integer) or k < 0:
             raise ValueError(f"k must be a non-negative integer, got {k!r}")
+        self._check_filter(allowed)
         ids = np.full((len(queries), k), MISSING_ID, dtype=np.int64)
         dists = np.full((len(queries), k), np.inf, dtype=np.float32)
         if len(self) == 0 or k == 0:
             return ids, dists
-        row_to_id, ef = self._store.row_to_id, max(int(ef), int(k))
+        ef = max(int(ef), int(k))
+        if allowed is None:
+            self._walk(queries, k, ef, None, ids, dists)
+            return ids, dists
+        passing = len(allowed.rows)
+        if passing**2 <= _SCAN_SWITCH * ef * len(self):
+            return scan(self._store, queries, k, allowed)
+        self._walk(queries, k, min(ef, passing), allowed.mask, ids, dists)
+        short = np.flatnonzero((ids != MISSING_ID).sum(axis=1) < min(k, passing))
+        if len(short):  # some nodes cannot be reached from the entry point (E6)
+            ids[short], dists[short] = scan(self._store, queries[short], k, allowed)
+        return ids, dists
+
+    def _walk(
+        self,
+        queries: np.ndarray,
+        k: int,
+        ef: int,
+        allowed: np.ndarray | None,
+        ids: np.ndarray,
+        dists: np.ndarray,
+    ) -> None:
+        """Walk the graph for each query, and write what it finds into ids and dists."""
+        row_to_id = self._store.row_to_id
         if self._compiled:
             # A copy in one fixed memory layout: Numba compiles again for every new layout.
             queries = np.array(
@@ -576,22 +636,24 @@ class HNSWIndex(Index):
             rows = np.full_like(ids, MISSING_ID)
             _load_compiled(True).search_rows(
                 *self._compiled_state(), queries, int(k), ef,
-                self._graph.entry_point, self._graph.max_level, rows, dists,
+                self._graph.entry_point, self._graph.max_level,
+                _NO_FILTER if allowed is None else allowed, rows, dists,
             )  # fmt: skip
             found = rows != MISSING_ID
             ids[found] = row_to_id[rows[found]]
-            return ids, dists
+            return
         for i, query in enumerate(queries):
-            rows, d = self._search_rows(query, ef)
+            rows, d = self._search_rows(query, ef, allowed)
             ids[i, : len(rows[:k])] = row_to_id[rows[:k]]
             dists[i, : len(rows[:k])] = d[:k]
-        return ids, dists
 
-    def _search_rows(self, query: np.ndarray, ef: int) -> tuple[np.ndarray, np.ndarray]:
+    def _search_rows(
+        self, query: np.ndarray, ef: int, allowed: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Algorithm 5: greedy down to layer 1, then search_layer with ef on layer 0."""
         graph = self._graph
         distances = self._distances_to(query)
         ep = np.array([graph.entry_point])
         for layer in range(graph.max_level, 0, -1):
             ep = search_layer(graph, distances, ep, 1, layer)[0]
-        return search_layer(graph, distances, ep, ef, 0)
+        return search_layer(graph, distances, ep, ef, 0, allowed=allowed)

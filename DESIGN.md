@@ -912,3 +912,79 @@ would no longer be in insertion order.
 and the new `rows` the number of rows. Version 1 files still load, because everything in them means the same.
 Version 1 code refuses version 2 files instead of showing deleted vectors. Loading also checks that ids, cells
 and levels agree on which rows are dead and that no link leads to a dead node.
+
+## Metadata filtering (step 22)
+
+`VectorForge.insert(ids, vectors, metadata=[...])` and `search(query, k, where={"category": "cs.CL", "year":
+{"gte": 2020}})`. Measured in E11 (`benchmarks/bench_filter.py`).
+
+**Three steps, kept apart.** SQLite says which ids fit (`MetadataStore.ids_where`), the index turns them into a
+`RowFilter` (`Index.allow`), and any number of searches use it (`allowed=`). SQLite never sees a vector, and the
+indexes never see metadata: they would take a list of ids from anywhere.
+
+**The table** has one row per vector and key, `(key, type, value, id)`, sorted in that order. The ids for one
+condition lie next to each other, so finding them costs O(log + the ids that fit). *Not chosen:* a JSON text per
+vector, which must be parsed for all N whatever the filter; one column per key, because a column name cannot be
+a parameter; an index per category, since filters combine freely.
+
+**What equals what** (`tests/test_metadata.py` checks every line):
+
+| stored | condition | fits | why |
+|---|---|---|---|
+| 2023 | `"2023"` | no | a number is not a text |
+| 2023 | `2023.0`, `{"gte": 2022.5}` | yes | all numbers are compared as numbers |
+| `"abc"` | `{"gte": 2020}` | no | SQLite sorts every text after every number and would say yes |
+| `True` | `1` | no | SQLite has no True and stores 1, so the type is stored next to the value |
+| `True` | `{"gt": False}` | error | True and False have no order |
+| no such key | anything | no | a missing key fits nothing; `None` is refused, so there is one way to say "unknown" |
+
+There is no "not equal": whether a vector without the key should fit has no good answer. There is no OR between
+keys either; `{"in": [...]}` covers several values of one key.
+
+**SQL injection.** Keys and values are always parameters (`?`), comparisons come from a fixed list, and nothing
+else of the filter gets into the SQL.
+
+**All or nothing.** `insert` puts the metadata into a SQLite transaction first. Then the index makes all its
+checks before it writes a vector. If either refuses, the transaction is undone, so no id ever has one without
+the other. `delete` works the same way. *Not covered, as before:* Ctrl-C or a full memory in the middle of
+HNSW's insertion.
+
+**Saving.** The database is saved as one more array, `metadata.npy`, in the index's folder. So the renames of
+step 20 protect both together: a test kills the program at every step of a save, and vectors and metadata were
+always from the same one. The format is **version 3**, because older code would drop the metadata at its next
+save. Versions 1 and 2 still load. A loaded database must have exactly our tables (a trigger would be SQL that
+runs later), pass SQLite's own check, and only name ids that are in the index.
+
+> Deleted metadata is overwritten at once (`secure_delete`), unlike a deleted vector's numbers, which stay until
+> `compact()`.
+
+**A `RowFilter`** holds the rows that pass as a mask (N bytes) and as a list. Row numbers mean something else
+after an insert, a delete or a compaction, so it also holds the store's `state`, an object replaced by every
+change. An old filter is then an error instead of a wrong answer. The engine keeps the last 8 filters, because
+making one can take longer than searching with it.
+
+**How each index filters**
+
+- **Brute force** copies the rows that pass into a small matrix, or scores everything and sets the others to
+  +inf. Copying a row costs about as much as scoring it 3 times, so for one query it pays below 25%.
+- **IVF** makes inverted lists of the rows that pass, and opens cells until it has scanned as many rows as
+  without a filter. nprobe cells alone would hold too few, the lesson of the empty cells in step 21. When no
+  more rows than that pass, it scans all of them and is exact.
+- **HNSW** filters inside the walk on layer 0: a node that does not pass is still a road, but no result. The walk
+  ends when it has ef results that pass and nothing nearer is left. *Not chosen:* leaving such nodes out of the
+  walk, which cuts the graph into pieces; filtering afterwards, which can leave nothing (E11 compares it).
+- **HNSW switches to brute force** when few pass. A walk has to meet about ef x N / m nodes to find ef that pass,
+  if m of N do. Brute force scores m. So they take equal time where m^2 = c x ef x N. The formula predicted
+  c = 20. Measured, it is 5.3-5.5 at 10K and 5.8-6.4 at 100K, so the code uses **c = 6**: brute force below
+  17% of 10K vectors and below 5.5% of 100K. Without the switch, a filter that 0.1% of 100K pass takes 22 ms
+  instead of 0.03 ms.
+- **Always k results** if k vectors pass: a walk that ends with fewer, because the graph has unreachable nodes
+  (E6), is finished by brute force.
+
+**What E11 found** (100K). With filters that have nothing to do with where a vector is, HNSW's recall is never
+lower than without a filter (0.95), and no point is slower than about 0.4 ms. *Known weakness:* a filter that
+leaves out the region the query is in. With 10 of 100 clusters passing, the walk finds 75% of the neighbours of
+such queries in 1.6 ms, and brute force all of them in 0.9 ms. The switch counts how many pass, not where they
+are. IVF finds 98% in 0.3 ms, and a larger `ef_search` helps HNSW. A filter used once costs more to make than
+its search, from 4 times as much (1% pass) to 200 times (all pass). With a kept filter, a search through the
+engine takes 0.04-0.28 ms, 0.01 ms more than the index alone.

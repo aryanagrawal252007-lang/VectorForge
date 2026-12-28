@@ -185,7 +185,7 @@ def test_the_header_is_readable_and_takes_numpy_integers(tmp_path):
     index.build(IDS, X)
     index.save(tmp_path / "idx")
     header = json.loads((tmp_path / "idx" / HEADER).read_text())
-    assert (header["version"], header["type"], header["dim"]) == (2, "ivf", DIM)
+    assert (header["version"], header["type"], header["dim"]) == (3, "ivf", DIM)
     assert (header["metric"], header["count"], header["rows"]) == ("l2", N, N)
     assert header["params"] == {"nlist": 4, "nprobe": 8, "train_size": 300, "seed": 3}
     assert {f"{name}.npy" for name in header["arrays"]} | {HEADER} == set(contents(tmp_path / "idx"))
@@ -262,7 +262,7 @@ def assert_refused(folder, match, load=HNSWIndex.load):
 
 
 def test_other_versions_are_refused(saved):
-    for version in (3, 0, "1", None):
+    for version in (4, 0, "1", None):
         edit_header(saved, version=version)
         assert_refused(saved, re.escape(f"format version {version!r}, but this VectorForge reads"))
         assert_refused(saved, "format version", VectorForge.load)
@@ -531,13 +531,13 @@ CRASHER = """
 import itertools, os, sys
 from pathlib import Path
 import numpy as np
-from vectorforge.indexes.flat import FlatIndex
+from vectorforge.engine import VectorForge
 
 root, before = Path(sys.argv[1]), sys.argv[2]
 EVENTS = {"open", "os.mkdir", "os.rename", "os.remove", "os.rmdir"}
-old, new = FlatIndex(2), FlatIndex(2)
-old.build([1, 2], np.eye(2))
-new.build([3, 4, 5], np.ones((3, 2)))
+old, new = VectorForge.create(2), VectorForge.create(2)
+old.insert([1, 2], np.eye(2), [{"save": "old"}] * 2)
+new.insert([3, 4, 5], np.ones((3, 2)), [{"save": "new"}] * 3)
 for stop_at in itertools.count(1):
     folder = root / str(stop_at)
     old.save(folder / "idx")
@@ -587,12 +587,15 @@ def test_a_program_that_dies_at_any_moment_loses_no_index(tmp_path, before):
                 assert {f"{name}.npy" for name in names} <= set(files), (moment, folder.name)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            loaded = [FlatIndex.load(path, mmap=mmap) for mmap in (False, True)]
-        ids = {tuple(index._store.row_to_id.tolist()) for index in loaded}
+            loaded = [VectorForge.load(path, mmap=mmap) for mmap in (False, True)]
+        ids = {tuple(engine.index._store.row_to_id.tolist()) for engine in loaded}
         assert ids in ({(1, 2)}, {(3, 4, 5)}), moment  # one whole index, never a mixture
+        save = "old" if ids == {(1, 2)} else "new"  # and the metadata from the same save
+        assert all(engine.metadata(i) == {"save": save} for engine in loaded for i in min(ids))
+        assert all(len(engine.search([0, 0], 9, where={"save": save})) == len(engine) for engine in loaded)
         recovered = [str(w.message) for w in caught]
         assert all(".idx.vectorforge-old" in message for message in recovered)  # says where
-        found.append(("old" if ids == {(1, 2)} else "new", bool(recovered)))
+        found.append((save, bool(recovered)))
 
         FlatIndex(2).save(path)  # the next save works and leaves nothing behind
         assert [p.name for p in path.parent.iterdir()] == ["idx"]

@@ -2,7 +2,7 @@
 
 import sys
 from collections.abc import Mapping
-from typing import Any, Self
+from typing import Any, NamedTuple, Self
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -11,6 +11,23 @@ from vectorforge.metrics import METRICS, normalize, squared_norms
 from vectorforge.persistence import check_array
 
 TOMBSTONE = -1  # the id of a deleted row; users cannot take it, because -1 means "no result"
+
+
+class RowFilter(NamedTuple):
+    """The rows a search may return, made once by `allow` and used for any number of searches.
+
+    Both forms, because each index needs another one: a graph walk asks "may this row be
+    returned?" (mask), brute force wants a list of what to score (rows).
+
+    Row numbers mean something else after a delete, an insert or a compaction. `state` is the
+    store's state when the filter was made, so that using an old filter is an error and not a
+    wrong answer.
+    """
+
+    mask: np.ndarray  # (N,) bool, never True for a dead row
+    rows: np.ndarray  # the same rows as numbers, ascending int64
+    state: object
+    lists: Any = None  # IVFIndex adds its inverted lists of these rows
 
 
 def _resized(old: np.ndarray, capacity: int, size: int) -> np.ndarray:
@@ -93,6 +110,7 @@ class VectorStore:
         self._row_to_id = np.empty(initial_capacity, dtype=np.int64)
         self._id_to_row: dict[int, int] = {}  # live vectors only
         self._dead_rows = np.empty(0, dtype=np.int64)
+        self._state = object()  # replaced by every change; see RowFilter
 
     # --- read-only information -----------------------------------------------------
 
@@ -203,6 +221,7 @@ class VectorStore:
         self._row_to_id[start:end] = ids
         self._id_to_row.update(zip(ids.tolist(), range(start, end), strict=True))
         self._size = end
+        self._state = object()
         return np.arange(start, end)
 
     def add(self, vector_id: int, vector: ArrayLike) -> int:
@@ -237,6 +256,7 @@ class VectorStore:
         rows = np.array([self._id_to_row.pop(i) for i in ids], dtype=np.int64)
         self._row_to_id[rows] = TOMBSTONE
         self._dead_rows = np.concatenate([self._dead_rows, rows])
+        self._state = object()
         return rows
 
     def compact(self) -> np.ndarray:
@@ -253,6 +273,7 @@ class VectorStore:
         self._id_to_row = {vector_id: row for row, vector_id in enumerate(self._row_to_id.tolist())}
         self._size = len(kept)
         self._dead_rows = np.empty(0, dtype=np.int64)
+        self._state = object()
         return kept
 
     # --- saving and loading ------------------------------------------------------------
@@ -299,6 +320,26 @@ class VectorStore:
         if len(store) != header["count"]:
             raise ValueError(f"ids.npy holds {len(store)} live ids, expected {header['count']}")
         return store
+
+    # --- filtering -------------------------------------------------------------------
+
+    @property
+    def state(self) -> object:
+        """A new object after every change, so `a is b` tells whether anything happened."""
+        return self._state
+
+    def allow(self, ids: ArrayLike) -> RowFilter:
+        """The filter that lets only these ids through. Ids that are not stored are ignored.
+
+        O(N) when the ids lie in a range of up to a few times N, because np.isin then uses a
+        table; otherwise it sorts. ~0.3 ms for N = 100K.
+        """
+        ids = np.asarray(ids)
+        if ids.ndim != 1 or (ids.size and ids.dtype.kind not in "iu"):
+            raise ValueError(f"ids must be a 1-D list of integers, got {ids.dtype} {ids.shape}")
+        # A dead row's id is -1: without the second test, -1 in `ids` would let dead rows pass.
+        mask = np.isin(self.row_to_id, ids.astype(np.int64)) & (self.row_to_id != TOMBSTONE)
+        return RowFilter(_read_only(mask), _read_only(np.flatnonzero(mask)), self._state)
 
     # --- looking up ------------------------------------------------------------------
 

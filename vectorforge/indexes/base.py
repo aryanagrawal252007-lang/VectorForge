@@ -7,6 +7,8 @@ from typing import Self
 import numpy as np
 from numpy.typing import ArrayLike
 
+from vectorforge.store import RowFilter, VectorStore
+
 MISSING_ID = -1  # pads results when fewer than k neighbours exist (reserved by VectorStore)
 COMPACT_ABOVE = 0.2  # share of dead rows above which `delete` compacts by itself
 
@@ -39,7 +41,10 @@ class Index(ABC):
       - a search returns exactly k results per query, best first; missing slots are padded
         with id -1 and distance +inf (`pad_results`)
       - ids are the user's non-negative integer ids (see VectorStore)
+      - the vectors are rows of a VectorStore, and rows never leave the index
     """
+
+    _store: VectorStore
 
     @property
     @abstractmethod
@@ -90,17 +95,48 @@ class Index(ABC):
         if self.dead_fraction > COMPACT_ABOVE:
             self.compact()
 
+    def allow(self, ids: ArrayLike) -> RowFilter:
+        """A filter for searches of this index that may only return these ids: `allowed=...`.
+
+        Make it once and use it for many searches: it costs O(N), which for a graph search is
+        more than the search itself. Ids that are not stored are ignored. Any change to the index
+        makes it invalid, and using it then raises ValueError.
+        """
+        return self._store.allow(ids)
+
+    def accepts(self, allowed: RowFilter) -> bool:
+        """Whether this filter was made by this index in its present state."""
+        return allowed.state is self._store.state
+
+    def _check_filter(self, allowed: RowFilter | None) -> None:
+        if allowed is not None and not (isinstance(allowed, RowFilter) and self.accepts(allowed)):
+            raise ValueError(
+                "`allowed` must be a filter from this index's allow(ids), made after the last "
+                "change to the index"
+            )
+
     @abstractmethod
-    def search(self, query: ArrayLike, k: int) -> tuple[np.ndarray, np.ndarray]:
+    def search(
+        self, query: ArrayLike, k: int, *, allowed: RowFilter | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
         """The k nearest neighbours of one query (D,): ids (k,) int64 and distances (k,)."""
 
     @abstractmethod
-    def search_batch(self, queries: ArrayLike, k: int) -> tuple[np.ndarray, np.ndarray]:
-        """The k nearest neighbours of each query (Q, D): ids (Q, k) and distances (Q, k)."""
+    def search_batch(
+        self, queries: ArrayLike, k: int, *, allowed: RowFilter | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The k nearest neighbours of each query (Q, D): ids (Q, k) and distances (Q, k).
+
+        With `allowed`, among the vectors that pass: every result passes, and there are k of
+        them whenever at least k vectors pass. The distances are the same as without a filter.
+        """
 
     @abstractmethod
-    def save(self, path: str | Path) -> None:
+    def save(self, path: str | Path, *, metadata: np.ndarray | None = None) -> None:
         """Write the index to the folder `path`: header.json and one .npy file per array.
+
+        `metadata` is for the engine: bytes to keep in the same folder. An index does not read
+        them, so loading an index without the engine and saving it again leaves them out.
 
         An index saved there before is replaced only once the new one is complete. A folder
         that holds anything else is refused (vectorforge.persistence).

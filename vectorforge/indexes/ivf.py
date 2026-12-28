@@ -3,17 +3,17 @@ only the cells whose centroids are nearest to the query."""
 
 import math
 from pathlib import Path
-from typing import Self
+from typing import NamedTuple, Self
 
 import numpy as np
 from numpy.typing import ArrayLike
 
 from vectorforge.indexes.base import MISSING_ID, Index
-from vectorforge.indexes.flat import store_distances
+from vectorforge.indexes.flat import scan, store_distances
 from vectorforge.indexes.kmeans import kmeans
 from vectorforge.metrics import normalize, squared_norms
 from vectorforge.persistence import check_array, load_folder, rebuilding, save_folder
-from vectorforge.store import VectorStore
+from vectorforge.store import RowFilter, VectorStore
 from vectorforge.topk import topk
 
 TRAIN_POINTS_PER_CELL = 256  # FAISS's max_points_per_centroid; E4: a sample costs < 1% inertia
@@ -25,6 +25,18 @@ def _check_count(name: str, value: object, *, allow_none: bool = False) -> None:
         return
     if isinstance(value, bool) or not isinstance(value, int | np.integer) or value < 1:
         raise ValueError(f"{name} must be a positive integer, got {value!r}")
+
+
+class Lists(NamedTuple):
+    """The inverted lists of all rows, or of the rows that pass a filter."""
+
+    order: np.ndarray  # rows sorted by cell, ascending inside a cell
+    offsets: np.ndarray  # (nlist + 1,) cell c is order[offsets[c] : offsets[c + 1]]
+    empty: np.ndarray  # the cells without rows
+
+
+def _lists(order: np.ndarray, sizes: np.ndarray) -> Lists:
+    return Lists(order, np.concatenate([[0], np.cumsum(sizes)]), np.flatnonzero(sizes == 0))
 
 
 class IVFIndex(Index):
@@ -51,6 +63,12 @@ class IVFIndex(Index):
     looks like the training data; call `build` again when it does not. `delete` takes vectors out
     of the lists, so no search sees them. The cells keep their centroids, but a search skips the
     empty ones: near a deleted group they would use up its nprobe (EXPERIMENTS.md, E10).
+
+    With a filter, `allow` makes lists of the rows that pass, and a search uses those. nprobe
+    cells may hold very few of them, and the neighbours that pass are spread over more cells. So
+    a search goes on to further cells until it has scanned as many rows as it scans on average
+    without a filter: the same work, spent on rows that count. If no more rows than that pass at
+    all, it scans every one of them and is exact.
 
     Complexity (N vectors, D dimensions, nlist cells, nprobe probed, m training points):
         build               k-means O(iterations x m x nlist x D) + O(N x nlist x D) assignment
@@ -84,9 +102,7 @@ class IVFIndex(Index):
         self._centroids: np.ndarray | None = None  # (nlist, D), prepared like the store
         self._c_sq_norms = np.empty(0, dtype=np.float32)  # ||c||^2 of every centroid
         self._labels = np.empty(0, dtype=np.int64)  # (N,) cell of every row, -1 if it is dead
-        self._order = np.empty(0, dtype=np.int64)  # (live rows,) sorted by cell
-        self._offsets = np.zeros(1, dtype=np.int64)  # (nlist + 1,) where each cell starts
-        self._empty = np.empty(0, dtype=np.int64)  # the cells without vectors
+        self._lists = _lists(np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64))
 
     # --- read-only information -----------------------------------------------------
 
@@ -131,19 +147,19 @@ class IVFIndex(Index):
     def cell_sizes(self) -> np.ndarray:
         """(nlist,) number of vectors in each cell."""
         self._trained_centroids()
-        return np.diff(self._offsets)
+        return np.diff(self._lists.offsets)
 
     def cell_ids(self, cell: int) -> np.ndarray:
         """The user ids of the vectors stored in one cell."""
         self._trained_centroids()
-        if not 0 <= cell < len(self._offsets) - 1:
-            raise IndexError(f"cell must be in [0, {len(self._offsets) - 1}), got {cell}")
-        rows = self._order[self._offsets[cell] : self._offsets[cell + 1]]
-        return self._store.row_to_id[rows]
+        order, offsets, _ = self._lists
+        if not 0 <= cell < len(offsets) - 1:
+            raise IndexError(f"cell must be in [0, {len(offsets) - 1}), got {cell}")
+        return self._store.row_to_id[order[offsets[cell] : offsets[cell + 1]]]
 
     @property
     def nbytes(self) -> int:
-        lists = self._labels.nbytes + self._order.nbytes + self._offsets.nbytes
+        lists = self._labels.nbytes + self._lists.order.nbytes + self._lists.offsets.nbytes
         cells = 0 if self._centroids is None else self._centroids.nbytes + self._c_sq_norms.nbytes
         return self._store.nbytes + lists + cells
 
@@ -195,11 +211,18 @@ class IVFIndex(Index):
         Dead rows (label -1) are in no list.
         """
         live = np.flatnonzero(labels >= 0)
-        counts = np.bincount(labels[live], minlength=len(self._centroids))
+        sizes = np.bincount(labels[live], minlength=len(self._centroids))
         self._labels = labels
-        self._order = live[np.argsort(labels[live], kind="stable")]
-        self._offsets = np.concatenate([[0], np.cumsum(counts)])
-        self._empty = np.flatnonzero(counts == 0)
+        self._lists = _lists(live[np.argsort(labels[live], kind="stable")], sizes)
+
+    # --- filtering (see Index.allow) --------------------------------------------------------
+
+    def allow(self, ids: ArrayLike) -> RowFilter:
+        """O(N): also takes the rows that pass out of the sorted lists, which stay sorted."""
+        allowed = super().allow(ids)
+        order = self._lists.order
+        sizes = np.bincount(self._labels[allowed.rows], minlength=self.nlist or 0)
+        return allowed._replace(lists=_lists(order[allowed.mask[order]], sizes))
 
     # --- deleting (see Index.delete and Index.compact) ------------------------------------
 
@@ -222,7 +245,7 @@ class IVFIndex(Index):
 
     # --- saving and loading (see Index.save and Index.load) ------------------------------
 
-    def save(self, path: str | Path) -> None:
+    def save(self, path: str | Path, *, metadata: np.ndarray | None = None) -> None:
         """The lists are not saved: _set_lists makes them again from the labels."""
         params = {
             "nlist": self._requested_nlist,
@@ -238,7 +261,7 @@ class IVFIndex(Index):
                 "labels": self._labels,
             }
         header = {"type": "ivf", **self._store.saved_header(), "params": params}
-        save_folder(path, header, arrays)
+        save_folder(path, header, arrays, metadata)
 
     @classmethod
     def load(cls, path: str | Path, *, mmap: bool = False) -> Self:
@@ -264,17 +287,27 @@ class IVFIndex(Index):
     # --- searching ---------------------------------------------------------------------
 
     def search(
-        self, query: ArrayLike, k: int, *, nprobe: int | None = None
+        self,
+        query: ArrayLike,
+        k: int,
+        *,
+        nprobe: int | None = None,
+        allowed: RowFilter | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """The k nearest neighbours of one query among its nprobe nearest cells."""
         query = np.asarray(query, dtype=np.float32)
         if query.ndim != 1:
             raise ValueError(f"query must have shape (D,), got {query.shape}; use search_batch")
-        ids, dists = self.search_batch(query[None, :], k, nprobe=nprobe)
+        ids, dists = self.search_batch(query[None, :], k, nprobe=nprobe, allowed=allowed)
         return ids[0], dists[0]
 
     def search_batch(
-        self, queries: ArrayLike, k: int, *, nprobe: int | None = None
+        self,
+        queries: ArrayLike,
+        k: int,
+        *,
+        nprobe: int | None = None,
+        allowed: RowFilter | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """ids (Q, k) and distances (Q, k), best first, padded with -1 / +inf.
 
@@ -284,16 +317,22 @@ class IVFIndex(Index):
         queries, nprobe = self._check_queries(queries, nprobe)
         if isinstance(k, bool) or not isinstance(k, int | np.integer) or k < 0:
             raise ValueError(f"k must be a non-negative integer, got {k!r}")
+        self._check_filter(allowed)
         ids = np.full((len(queries), k), MISSING_ID, dtype=np.int64)
         dists = np.full((len(queries), k), np.inf, dtype=np.float32)
         if self._centroids is None or k == 0:
             return ids, dists  # nothing stored yet: every slot is padding
         X, sq_norms, row_to_id = self._store.vectors, self._store.sq_norms, self._store.row_to_id
-        probed = self._probe(queries, nprobe)
+        order, offsets, _ = lists = self._lists if allowed is None else allowed.lists
+        if allowed is None:
+            probed = self._probe(queries, nprobe, lists)
+        else:
+            enough = max(k, nprobe * len(self) / len(self._centroids))
+            if len(allowed.rows) <= enough:
+                return scan(self._store, queries, k, allowed)
+            probed = self._probe_until(queries, nprobe, lists, enough)
         for i, (query, cells) in enumerate(zip(queries, probed, strict=True)):
-            rows = np.concatenate(
-                [self._order[self._offsets[c] : self._offsets[c + 1]] for c in cells.tolist()]
-            )
+            rows = np.concatenate([order[offsets[c] : offsets[c + 1]] for c in cells.tolist()])
             rows.sort()  # ascending rows: ties go to the lower row, as in FlatIndex
             d = store_distances(query[None, :], X[rows], sq_norms[rows], self.metric)[0]
             best, best_d = topk(d, k)
@@ -309,7 +348,7 @@ class IVFIndex(Index):
         tells, for every nprobe at once, whether a given vector's cell would be scanned.
         """
         self._trained_centroids()
-        return self._probe(*self._check_queries(queries, nprobe))
+        return self._probe(*self._check_queries(queries, nprobe), self._lists)
 
     def _check_queries(self, queries: ArrayLike, nprobe: int | None) -> tuple[np.ndarray, int]:
         queries = np.asarray(queries, dtype=np.float32)
@@ -319,7 +358,16 @@ class IVFIndex(Index):
         _check_count("nprobe", nprobe)
         return queries, int(nprobe)
 
-    def _probe(self, queries: np.ndarray, nprobe: int) -> np.ndarray:
+    def _probe_until(
+        self, queries: np.ndarray, nprobe: int, lists: Lists, enough: float
+    ) -> list[np.ndarray]:
+        """Per query: its nearest cells, at least nprobe, and more until they hold `enough` rows."""
+        ranked = self._probe(queries, len(self._centroids) - len(lists.empty), lists)
+        held = np.cumsum(np.diff(lists.offsets)[ranked], axis=1)
+        counts = np.maximum((held < enough).sum(axis=1) + 1, nprobe)
+        return [cells[:count] for cells, count in zip(ranked, counts.tolist(), strict=True)]
+
+    def _probe(self, queries: np.ndarray, nprobe: int, lists: Lists) -> np.ndarray:
         """`probe` without the checks: one (chunk, nlist) distance matrix + top-k per chunk."""
         nlist = len(self._centroids)
         chunk = max(1, _CHUNK_BYTES // (12 * nlist))
@@ -328,8 +376,8 @@ class IVFIndex(Index):
             d = store_distances(
                 queries[start : start + chunk], self._centroids, self._c_sq_norms, self.metric
             )
-            if len(self._empty):
-                d[:, self._empty] = np.inf  # ranked last: a probe there finds nothing
+            if len(lists.empty):
+                d[:, lists.empty] = np.inf  # ranked last: a probe there finds nothing
             parts.append(topk(d, min(nprobe, nlist))[0])
         return np.concatenate(parts)
 

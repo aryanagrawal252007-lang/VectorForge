@@ -4,6 +4,7 @@
       header.json      format, version, index type, dim, metric, count, params, names of the arrays
       vectors.npy      the array's bytes as they are in memory, after a short header of NumPy's
       ids.npy          ...
+      metadata.npy     only if there is metadata: the bytes of a SQLite database
 
 This module knows files, not indexes: each index decides which arrays and settings describe it
 (its `save`) and how to rebuild itself from them (its `load`).
@@ -37,10 +38,12 @@ import numpy as np
 
 FORMAT = "vectorforge-index"
 # Raise it whenever older code would misread the files. 2: rows can be deleted (id -1), which
-# version 1 does not know. Files of version 1 mean the same in version 2, so both can be read.
-VERSION = 2
-READABLE = (1, 2)
+# version 1 does not know. 3: there can be metadata, which older code would drop at its next save
+# without a word. Files of older versions mean the same as before, so all can be read.
+VERSION = 3
+READABLE = (1, 2, 3)
 HEADER = "header.json"
+METADATA = "metadata"  # the one array that belongs to the engine and not to the index
 
 
 class IndexFileError(ValueError):
@@ -147,9 +150,14 @@ def _plain(value: object) -> int:
 
 
 def save_folder(
-    path: str | Path, header: Mapping[str, Any], arrays: Mapping[str, np.ndarray]
+    path: str | Path,
+    header: Mapping[str, Any],
+    arrays: Mapping[str, np.ndarray],
+    metadata: np.ndarray | None = None,
 ) -> None:
     """Write a header and arrays to the folder `path`, replacing an index saved there before.
+
+    `metadata` is one more array, so vectors and metadata always come from the same save.
 
     If this fails or the program dies, `path` still loads: as the index that was there before
     or, once the new one is in place, as the new one (see the top of this file). The old files
@@ -157,6 +165,8 @@ def save_folder(
     macOS, deleted files stay readable while they are mapped.
     O(bytes), plus the disk's time to confirm them.
     """
+    if metadata is not None:
+        arrays = {**arrays, METADATA: metadata}
     target, new, old = _places(path)
     _check_replaceable(target)
     if _is_index(old) and not _is_index(target):
@@ -255,7 +265,19 @@ def load_folder(
     header = _read_header(folder)
     if header.get("type") != index_type:
         raise IndexFileError(f"{folder} holds a {header.get('type')!r} index, not {index_type!r}")
-    return header, {name: _read_array(folder / f"{name}.npy", mmap) for name in header["arrays"]}
+    names = [name for name in header["arrays"] if name != METADATA]  # see load_metadata
+    return header, {name: _read_array(folder / f"{name}.npy", mmap) for name in names}
+
+
+def load_metadata(path: str | Path) -> np.ndarray | None:
+    """The metadata saved with an index, or None if there was none. Never mapped."""
+    folder = _find(path)
+    if METADATA not in _read_header(folder)["arrays"]:
+        return None
+    data = _read_array(folder / f"{METADATA}.npy", mmap=False)
+    if data.dtype != np.uint8 or data.ndim != 1:
+        raise IndexFileError(f"{METADATA}.npy holds {data.dtype} {data.shape}, expected bytes")
+    return data
 
 
 def check_array(
