@@ -240,7 +240,8 @@ ascending; (N,) -> (k',), (Q, N) -> (Q, k'), k' = min(k, N).
 ## Engine facade and first CLI command (step 10)
 
 `vectorforge/engine.py`: `VectorForge` (`create`, `insert`, `search`) and `Hit(id, distance)`.
-`vectorforge/cli.py`: `vectorforge search DATA.npy --query 1,1 -k 5` (Typer).
+`vectorforge/cli.py`: `vectorforge search` (Typer). The other commands came with step 28, and since then it searches a saved
+collection and no longer a `.npy` file.
 
 - **One front door (facade).** The CLI, the REST API (step 29) and the RAG app (step 32) use
   only `VectorForge`; it owns an `Index` and hides the store, metrics and top-k behind three
@@ -269,8 +270,6 @@ ascending; (N,) -> (k',), (Q, N) -> (Q, k'), k' = min(k, N).
   `[project.scripts]` makes `pip install` create the `vectorforge` command. *Not chosen:*
   `argparse` (standard library, about 3x the code). A callback makes `search` a sub-command
   already, so adding `create`, `insert`, `info` (step 28) does not change how it is called.
-- **Known limit:** no saving yet, so the CLI rebuilds the index from the `.npy` file on every
-  call (O(ND)). Step 20 adds save/load, after which `search` will open a saved index instead.
 
 ## Evaluation harness (step 11)
 
@@ -395,9 +394,8 @@ show what each cell holds.
 - **`nprobe`** is a property and can be passed per call (`search(q, k, nprobe=4)`). It is capped
   at nlist. Changing it needs no rebuild, so sweeps build once (`evaluation.build_index` + `measure`).
 - **`add` needs trained cells.** It assigns new vectors to the existing cells without retraining
-  (fine while new data looks like the training data); before `build` it raises. Not yet in the
-  engine's index registry, because `VectorForge.insert` uses `add`: it joins with the CLI `build`
-  command (step 28).
+  (fine while new data looks like the training data); before `build` it raises. So a collection
+  starts as brute force and becomes an IVF with `VectorForge.build` (step 28).
 - **search_batch**: ranking the cells is one (Q x nlist) matrix multiply for the whole batch;
   scanning is one query at a time, because each query scans different cells.
 - **Shared distance code.** `store_distances(queries, vectors, sq_norms, metric)` (moved out of
@@ -1351,3 +1349,50 @@ Measured in E16 (`benchmarks/bench_ivf_pq.py`): 100K vectors, 256 cells, one que
 int8 searches 1.4 to 2.3 times faster. It would change how rows, deletes and saved files work, so it is a step of its own.
 
 Not done either: OPQ (rotating the vectors before cutting them), and more than one table lookup at a time with SIMD instructions.
+
+## The command line and `VectorForge.build` (step 28)
+
+`vectorforge/cli.py`: `create`, `insert`, `build`, `search`, `delete`, `info`, `bench`. New in the engine: `build`, `set_search`, `info`,
+`next_id`, and settings for `create`. The README has a tour.
+
+**A collection starts as brute force, and `build` changes its index.** IVF, IVF-PQ, PQ and int8 have to see typical vectors before the first
+insert, so "create an IVF, then insert" cannot work. Brute force needs nothing. So: create, insert, search exactly, and when it gets too slow,
+`build("hnsw")` puts the same vectors behind another index. Ids and metadata stay, and deleted vectors are left out.
+
+- *Not chosen:* `build` with a file of vectors. Then the index would have to be chosen before there is any data, and trying another one would
+  need the file again.
+- *Not chosen:* training by itself after the first N inserts. An insert that suddenly takes seconds is hard to explain.
+- **The new index is finished before it replaces the old one.** So an error changes nothing, but for a moment both are in memory.
+- **Nothing is built from rounded vectors.** With int8, PQ or no stored vectors the exact ones are gone. Rounding them a second time would lose recall and
+  nobody would notice, so it is an error. `build --to FOLDER` keeps the exact collection and writes a second one.
+- **Settings are read from each index's `__init__`** (`index_settings`), so there is one list of names. A wrong name gets the right ones as an answer.
+  `set_search` changes the four settings that need no build.
+
+**A command forgets everything when it ends,** so the folder is its memory. `insert`, `delete` and `build` load it, change it, and save it last. The save
+replaces everything at once (step 20), so a command that fails leaves the folder as it was. A test compares every byte.
+
+- **Every change writes the whole folder,** O(ND). 100K vectors are 52 MB, so 1,000 inserts of one vector write 52 GB, one insert of 1,000 writes 52 MB.
+  *Not chosen:* a log of changes that is only appended to, as databases have. It needs code that repeats the log after a crash.
+- **One writer at a time.** Two inserts at once both load the old state, and the one that saves last undoes the other (a "lost update"). The CLI only
+  documents this. The REST API (step 29) is one program that holds the collection, so there a lock can prevent it.
+- **`search` and `info` map the files** instead of reading them.
+
+**Starting a program takes longer than a search.** 100K vectors, whole command, a rough measurement with a browser open:
+
+| command | brute force | IVF | HNSW |
+|---|---:|---:|---:|
+| `search`, one query | 0.18 s | 0.19 s | 0.44 s |
+| `insert`, one vector | 0.22 s | | 0.49 s |
+
+HNSW is the slowest here, because Numba has to be loaded and the graph checked first; its search itself takes about 0.2 ms. So an index does not pay for single
+commands. It pays when one program answers many queries: `--query-file` with many of them, Python, or the REST API. `search` prints the time after a
+warm-up search, as all our benchmarks do, and says so.
+
+**Errors.** What the user did wrong is one line on stderr and exit code 1. Any other exception keeps its traceback, because it is our bug. One trap: Typer ends
+a command by raising `Exit`, which is a `RuntimeError`, so our own handler caught it and reported every error twice.
+
+- **`create` and `build --to` never replace anything,** not even a collection whose save was interrupted. Its folder is missing for the moment, and the only
+  good copy is the one next to it, which a new save would delete.
+- **`k` is capped at the number of vectors** in `VectorForge.search`. An index pads its answer to k, so k = 10^18 asked for more memory than exists.
+- **A query with NaN or infinity is refused.** Before, all its distances were NaN and the "nearest" vectors were just the first ones.
+- **Metadata is one JSON object per line** (JSONL). *Not chosen:* one JSON list. With lines, an error has a line number.

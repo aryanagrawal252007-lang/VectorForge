@@ -1,9 +1,10 @@
 """The engine: one front door (a facade) for creating a collection, inserting and searching.
 
 The CLI, the REST API and the RAG app talk only to `VectorForge`, never to an index directly,
-so switching from brute force to an approximate index is one string: `index="hnsw"`.
+so switching from brute force to an approximate index is one string: `build("hnsw")`.
 """
 
+import inspect
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -39,6 +40,43 @@ INDEXES: dict[str, type[Index]] = {
 }
 _KEPT_FILTERS = 8  # each holds N bytes + 8 per vector that passes (IVF: 16)
 
+# Settings that only change how a search works, so they need no rebuild. No index has all of them.
+SEARCH_SETTINGS = ("nprobe", "ef_search", "n_probes", "rerank")
+
+
+def index_settings(index: str) -> list[str]:
+    """The names of the settings that this index type takes, besides dim and metric.
+
+    Read from the signature of its __init__, so a new setting needs no second list here.
+    `compiled` is left out: it says how this computer runs HNSW and nothing about the index.
+    """
+    if index not in INDEXES:
+        choices = ", ".join(sorted(INDEXES))
+        raise ValueError(f"unknown index {index!r}; choose one of: {choices}")
+    names = inspect.signature(INDEXES[index]).parameters
+    return [name for name in names if name not in ("dim", "metric", "compiled")]
+
+
+def _check_values(settings: Mapping[str, Any]) -> None:
+    """Two checks that the indexes leave to NumPy and Numba, whose errors nobody understands. All
+    others are made by the index itself."""
+    for name, value in settings.items():
+        if isinstance(value, int) and abs(value) >= 2**63:
+            raise ValueError(f"{name} = {value} is too large")
+    seed = settings.get("seed", 0)
+    if isinstance(seed, bool) or not isinstance(seed, int | np.integer) or seed < 0:
+        raise ValueError(f"seed must be a whole number from 0 on, got {seed!r}")
+
+
+def _make_index(index: str, dim: int, metric: str, settings: Mapping[str, Any]) -> Index:
+    """A new, empty index. Without the check a wrong name would be a TypeError about __init__."""
+    known = index_settings(index)
+    unknown = [name for name in settings if name not in known]
+    if unknown:
+        raise ValueError(f"{index} has no setting {unknown[0]!r}; it has: {', '.join(known)}")
+    _check_values(settings)
+    return INDEXES[index](dim, metric, **settings)
+
 
 class Hit(NamedTuple):
     """One search result. `distance` follows the score convention: smaller = more similar."""
@@ -61,7 +99,7 @@ class VectorForge:
     was not used since the last change costs O(N) once (Index.allow, MetadataStore.ids_where).
 
     Threads: any number of threads may search and read metadata at the same time, also while one
-    of them saves. None of that may run during an insert, a delete or a compact, and nothing may
+    of them saves. None of that may run during an insert, delete, build or compact, and nothing may
     use a collection before load has returned it: such a search could see half of the change.
     Nothing here checks this; whoever changes a collection that others are searching has to put a
     lock around both.
@@ -74,12 +112,15 @@ class VectorForge:
         self._filters_lock = threading.Lock()  # held while that dict is looked at or changed
 
     @classmethod
-    def create(cls, dim: int, metric: str = "l2", index: str = "flat") -> Self:
-        """A new, empty collection. `index` names the index type (a key of INDEXES)."""
-        if index not in INDEXES:
-            choices = ", ".join(sorted(INDEXES))
-            raise ValueError(f"unknown index {index!r}; choose one of: {choices}")
-        return cls(INDEXES[index](dim, metric))
+    def create(cls, dim: int, metric: str = "l2", index: str = "flat", **settings: Any) -> Self:
+        """A new, empty collection. `index` names the index type (a key of INDEXES), `settings` are
+        the ones of that type: create(128, index="hnsw", m=32).
+
+        The default is brute force, which can be filled and searched at once. IVF, IVF-PQ, PQ and
+        int8 have to learn from typical vectors before the first insert. So insert into a
+        brute-force collection, then call `build`.
+        """
+        return cls(_make_index(index, dim, metric, settings))
 
     @classmethod
     def load(cls, path: str | Path, *, mmap: bool = False) -> Self:
@@ -120,6 +161,35 @@ class VectorForge:
     @property
     def metric(self) -> str:
         return self._index.metric
+
+    @property
+    def next_id(self) -> int:
+        """One more than the largest id in use, 0 for an empty collection: ids for vectors that
+        come without any. If the largest one was deleted, its number is given out again."""
+        ids = self._index._store.row_to_id
+        return int(ids.max()) + 1 if len(ids) else 0  # a deleted row has -1
+
+    def info(self) -> dict[str, Any]:
+        """What a person wants to know about the collection. O(rows with metadata)."""
+        store = self._index._store
+        names = {type_: name for name, type_ in INDEXES.items()}
+        name = names.get(type(self._index), type(self._index).__name__)
+        settings = {
+            setting: getattr(self._index, setting)
+            for setting in (index_settings(name) if name in INDEXES else [])
+            if setting != "storage" and hasattr(self._index, setting)
+        }
+        return {
+            "index": name,
+            "settings": settings,
+            "storage": store.storage,
+            "dim": self.dim,
+            "metric": self.metric,
+            "vectors": len(self),
+            "deleted": len(store.dead_rows),
+            "with_metadata": len(self._metadata),
+            "nbytes": self._index.nbytes,
+        }
 
     def __len__(self) -> int:
         return len(self._index)
@@ -163,6 +233,53 @@ class VectorForge:
             self._metadata.delete(ids)
             self._index.delete(ids)
 
+    def build(self, index: str, *, n_threads: int = 1, **settings: Any) -> None:
+        """Put the same vectors behind another index, or behind the same type with other settings.
+
+        Ids and metadata stay. Deleted vectors are left out. The new index is finished before it
+        replaces the old one, so an error changes nothing; until then both are in memory.
+
+        It needs the exact vectors. A collection whose storage is int8, pq or none has kept only
+        rounded ones, or none. Building from rounded vectors would round them a second time and
+        nobody would notice the loss, so that is an error.
+
+        Costs what the index's own `build` costs. n_threads > 1 works for IVF and IVF-PQ.
+        """
+        store = self._index._store
+        if store.storage != "float32":
+            raise ValueError(
+                f"this collection has storage {store.storage!r}, so the exact vectors are gone: "
+                "insert them into a new collection and build that one"
+            )
+        if len(store) == 0:
+            raise ValueError("the collection is empty: insert vectors before building an index")
+        new = _make_index(index, self.dim, self.metric, settings)
+        options = {}
+        if "n_threads" in inspect.signature(new.build).parameters:
+            options["n_threads"] = n_threads
+        elif n_threads != 1:
+            raise ValueError(f"{index} is always built by one thread, got n_threads = {n_threads}")
+        ids, vectors = store.row_to_id, store.vectors
+        if len(store.dead_rows):  # copies the rest; without deletes nothing is copied here
+            alive = ids >= 0
+            ids, vectors = ids[alive], vectors[alive]
+        new.build(ids, vectors, **options)
+        self._index = new
+        self._filters.clear()  # they were made by the old index
+
+    def set_search(self, **settings: int) -> None:
+        """Change settings that need no rebuild: nprobe, ef_search, n_probes or rerank, whichever
+        this index has. All names are checked before anything changes."""
+        known = [name for name in SEARCH_SETTINGS if hasattr(self._index, name)]
+        for name in settings:
+            if name not in known:
+                has = f"it has: {', '.join(known)}" if known else "it has none"
+                index = self.info()["index"]
+                raise ValueError(f"{name!r} is no search setting of this {index} index; {has}")
+        _check_values(settings)
+        for name, value in settings.items():
+            setattr(self._index, name, value)
+
     def compact(self) -> None:
         """Remove deleted vectors from memory for good (delete does this by itself at times)."""
         self._index.compact()
@@ -204,6 +321,11 @@ class VectorForge:
 
         Returns fewer than k hits only if fewer than k vectors are stored, or fit.
         """
+        if not np.isfinite(np.asarray(query, dtype=np.float32)).all():
+            raise ValueError("the query contains NaN or infinity")  # its distances would all be NaN
+        most = max(1, len(self))
+        if isinstance(k, int | np.integer) and k > most:
+            k = most  # an index pads its answer to k, and a huge k would fill the memory
         ids, dists = self._index.search(query, k, allowed=self._filter(where))
         keep = ids != MISSING_ID
         # .tolist() turns NumPy scalars into plain Python int/float (printable, JSON-ready)
