@@ -992,7 +992,20 @@ engine takes 0.04-0.28 ms, 0.01 ms more than the index alone.
 ## Several threads (step 23)
 
 `search_batch(queries, k, n_threads=4)` and `IVFIndex.build(ids, vectors, n_threads=4)`. The default is 1.
-The benchmark for this (E12, `benchmarks/bench_threads.py`) has not been run yet.
+Measured in E12 (`benchmarks/bench_threads.py`).
+
+**How many threads: at most as many as there are fast cores, 4 on this laptop.** 100K vectors, a batch of 1,000 queries, against 1 thread:
+
+| index | 2 threads | 4 threads | 8 threads (4 fast and 4 slow cores) |
+|---|---:|---:|---:|
+| brute force | 1.83x | 2.94x | 3.38x |
+| IVF | 1.85x | 2.70x | **0.41x** |
+| HNSW | 1.89x | 3.46x | 3.75x |
+
+With 8 threads IVF is slower than with one. The same 8 threads on the 4 fast cores alone are 4.7 times faster (rough test), so it is the slow
+cores that hurt: probably one of them holds the GIL while the fast ones wait. Something similar happens to every index when many threads ask
+single queries: with 8 threads all of them together answer fewer than with 4, and one query takes 6 to 21 times as long. IVF-PQ was not measured, but has the same
+kind of Python loop as IVF. *Not chosen:* a limit in the code. The right number depends on the processor, and the caller knows it.
 
 **Why threads work here at all.** The GIL (global interpreter lock) lets only one thread run Python code at a
 time. NumPy gives it back during large operations, and our compiled search does too (`nogil=True` on
@@ -1004,10 +1017,10 @@ time. NumPy gives it back during large operations, and our compiled search does 
   `ThreadPoolExecutor`) serves all three indexes and k-means.
 
 **Splitting the work.** A batch is cut into chunks of 32 queries, and an idle thread takes the next chunk. So a slow
-core simply does fewer of them. Every chunk writes to its own rows of the result, so no lock is needed. 32 was
-measured: with brute force at 100K, chunks of 8 / 32 / 128 queries take 1.10 / 0.78 / 1.35 ms per query on one
-thread. Before this step a chunk was as large as 256 MB allowed (223 queries at 100K), so batches are now 1.8x
-faster on one thread too. For the k-means assignment it is 2,048 rows.
+core simply does fewer of them. Every chunk writes to its own rows of the result, so no lock is needed. 32 was chosen
+in a trial with brute force at 100K (8 / 32 / 128 queries: 1.10 / 0.78 / 1.35 ms per query on one thread). In the benchmark
+32 and 128 are equally fast (0.76 and 0.78 ms), and all 1,000 queries in one chunk take 4.8 ms per query. Small chunks also
+share the work better. For the k-means assignment it is 2,048 rows.
 
 **The same results, bit for bit, for every number of threads.** Float arithmetic rounds, so the order of the
 operations matters.
@@ -1043,10 +1056,12 @@ the REST API (step 29), the first place where strangers search and insert at the
 **Amdahl's law.** If a job takes R seconds that cannot be split and S that can, n threads need R + S/n. That
 assumes that every core is as fast as the first. This processor has 4 fast and 8 slow cores, so the law promises too
 much for 8 threads. The benchmark therefore also divides by what 8 threads really gain in a loop that uses nothing
-but the cores.
+but the cores (5.5x). Building IVF at 100K takes 3.50 s with 1 thread and 2.81 s with 4, where the law says 2.67: only 1.25 times
+faster, because 61% of the time goes into choosing the first centroids, which is not split.
 
 **OpenBLAS has threads of its own** for large matrix multiplies. Together with ours there are more threads than
-cores. So set `OPENBLAS_NUM_THREADS=1` before Python starts when using `n_threads` > 1.
+cores. So set `OPENBLAS_NUM_THREADS=1` before Python starts when using `n_threads` > 1. For brute force 4 of our threads answer 3,893
+queries per second, 4 of OpenBLAS's 1,684, and both together 2,229.
 
 ## LSHIndex: random hyperplanes (step 24)
 
@@ -1125,8 +1140,17 @@ more than speed. For the RAG demo HNSW and IVF are the better choices.
 ## int8 storage: scalar quantization (step 25)
 
 `vectorforge/quantize.py`: `ScalarQuantizer`. Used through `VectorStore(..., storage="int8")`, `FlatIndex(...,
-storage="int8")` and `HNSWIndex(..., storage="int8")`. The benchmark is `benchmarks/bench_int8.py` (E14). It has not been
-run in full yet; the numbers below come from trials, which E14 lists too.
+storage="int8")`, `HNSWIndex(..., storage="int8")` and, since step 27, `IVFIndex(..., storage="int8")`. Measured in E14
+(`benchmarks/bench_int8.py`), clustered data, 100K vectors, one query at a time:
+
+| index | recall@10, float32 / int8 | ms, float32 / int8 | MB, float32 / int8 |
+|---|---:|---:|---:|
+| Flat | 1.000 / 0.970 | 2.812 / 1.147 | 64.0 / 25.6 |
+| HNSW, ef_search 50 | 0.957 / 0.938 | 0.117 / 0.089 | 79.3 / 40.9 |
+| HNSW, ef_search 400 | 1.000 / 0.970 | 0.318 / 0.261 | 79.3 / 40.9 |
+
+So int8 costs about 3 of 100 neighbours, and no ef_search brings them back. Use it when memory counts, and float32 for a recall above 0.97.
+Batches of 32 queries are not faster with int8 (0.797 against 0.756 ms per query).
 
 **The idea.** Every number of a stored vector is rounded to one of 256 levels and kept as one byte (uint8) instead of
 four. The levels of a dimension go from its smallest to its largest value in 255 equal steps:
@@ -1152,10 +1176,10 @@ Example: values from -2.0 to 3.1 give a step of 0.02. 0.537 becomes code 127, wh
 - **Norms are those of the rounded vectors.** So an l2 distance is exactly the distance to what is stored, and only
   the vector is wrong, not the formula as well.
 - **Cosine divides by the rounded vector's length.** Rounding leaves lengths between about 0.996 and 1.004, and without
-  the division a longer vector would look more similar. Recall on clustered data: 0.968 with it, 0.946 without.
+  the division a longer vector would look more similar. Recall on clustered data: 0.968 with it, 0.946 without (trial).
   A zero vector is not scaled, because it has no direction and its rounded version would get a random one.
 - **It is a setting of the store, not an index of its own.** Ids, tombstones, growth and compaction are the same for floats
-  and bytes, and every index that asks the store for its vectors gets decoded ones. IVF and LSH do not offer it yet.
+  and bytes, and every index that asks the store for its vectors gets decoded ones. LSH does not offer it.
 
 **Brute force has two ways to multiply** (`flat._code_dots`), because BLAS cannot multiply bytes:
 
@@ -1166,14 +1190,13 @@ Example: values from -2.0 to 3.1 give a step of 0.02. 0.537 becomes code 127, wh
 **HNSW.** The graph is built from the rounded vectors, because those are what a search meets and all that a loaded index
 still has when more are added. Comparing a query with stored vectors uses the weights above. Choosing links compares two
 stored vectors, so there both have to be decoded, inside the loop and without storing them
-(`hnsw_fast.distance_between`). Numba makes a second version of every compiled function for codes, from the same source.
+(`hnsw_fast.distance_between`). Building is still not slower: 12.1 s against 14.5 with float32 on clustered data, 48.7 against 50.8 on random data. Numba makes a second version of every compiled function for codes, from the same source.
 float32 indexes give the same graphs and results as before, bit for bit (checked with hashes against the old code).
 
 ## PQIndex: Product Quantization (step 26)
 
 `vectorforge/quantize.py`: `ProductQuantizer`. `vectorforge/indexes/pq.py`: `PQIndex(dim, metric, m=16)`, or `index="pq"`
-in the engine. The benchmark is `benchmarks/bench_pq.py` (E15). It has not been run in full yet; the numbers below come from
-trials, which E15 lists too.
+in the engine. Measured in E15 (`benchmarks/bench_pq.py`).
 
 **The idea.** Cut a vector into m pieces, and replace each piece by the number of the nearest of 256 typical pieces
 (centroids, found by our own k-means): m bytes per vector. At 128 dimensions and m = 16 that is 16 bytes instead of 512.
@@ -1191,13 +1214,16 @@ The distance to a code is then m lookups, added up. The query itself is not roun
 - **PQ alone is a poor index on our data:** recall@10 is 0.07 at m = 16. But 38% of the true top 10 are among the best 100 and 88%
   among the best 500. As many picked at random from the query's own cluster would hold 10% and 50%. So PQ is a cheap
   first step before exact distances (re-ranking), and m = 4 or 8 do little more than find the cluster.
+- **Time:** 0.028 ms per byte of code plus 0.44 ms that do not depend on m (probably mostly picking the best 10 of 100K distances). At m = 16
+  one query takes 0.87 ms, against 1.14 with int8 and 2.80 with float32. With 32 queries at a time float32 is faster (0.77 against 0.85 ms).
 - **256 centroids per piece**, because their numbers fill one byte exactly. *Not chosen:* 16 centroids (half a byte), which
   allow faster lookups with SIMD instructions but have larger errors.
 - **The pieces are the dimensions in their given order.** PQ treats them as independent. *Not chosen:* rotating the data
   first so that this is truer (OPQ). It needs another training step, and on our synthetic data, which has no
   structure inside a cluster, it could not help.
-- **10,240 training vectors by default** (40 per centroid). 65,536 took 5 times as long and gave the same recall. Real data may
-  need more: `train_size`.
+- **10,240 training vectors by default** (40 per centroid). More gave nothing (25,600 in E15; 65,536 in a trial, which took 5 times as long). On
+  our synthetic data even 256 give the same recall, in 0.7 s instead of 2.9, probably because it has no structure inside a cluster to learn. Real data
+  may need more, so the default stays until it is tested on real data (step 30): `train_size`.
 - **`build` learns the centroids**, and they are saved with the codes. Adding before a build is an error, for the same reason as
   with int8. With fewer than 256 vectors the codebooks are smaller: every vector is a centroid, and nothing is rounded.
   Vectors added later are rounded to those few, so build again once there are more. Asking for fewer than 256
@@ -1238,7 +1264,7 @@ against 64.04 MB for float32. No original vectors are kept. The ids are now 88% 
 - *Disk:* `load(mmap=True)` can already do this without new code, for both. It is as fast as RAM once the system has the
   file in its cache. A query that has to read from the disk took 50 ms, so it should be a choice and not the default.
 
-With better vectors in RAM, PQ saves no memory: int8 alone takes 128 bytes per vector and has a recall of 0.969 (E14), against
+With better vectors in RAM, PQ saves no memory: int8 alone takes 128 bytes per vector and has a recall of 0.970 (E14), against
 144 bytes and 0.869. What PQ can then save is time, by reading 16 bytes per vector instead of 128 in the first step. It saves
 memory only when the better vectors are on disk, or left out. So step 27 has to compare IVF-PQ with re-ranking against IVF
 over int8 vectors, not only against float32.
@@ -1248,8 +1274,7 @@ over int8 vectors, not only against float32.
 A search has three stages: the nprobe nearest cells, as in IVF; a rough distance to every vector in them, by codes of m = 16 bytes; and
 exact or int8 distances for the best `rerank` = 500 of them.
 
-**All times in this section are rough:** they are from short trials, on battery and with a browser open, until the full benchmark (E16)
-has run. Recalls and memory are reliable.
+Measured in E16 (`benchmarks/bench_ivf_pq.py`): 100K vectors, 256 cells, one query at a time, 1 thread.
 
 - **The default needs more memory than IVF with int8: 148 bytes per vector against 128,** counting only vectors and codes. The codes (16)
   and their lengths (4) come on top of the int8 vectors (128) that the re-ranking needs. The whole index: 295 bytes per vector
@@ -1258,12 +1283,12 @@ has run. Recalls and memory are reliable.
 | | codes with their lengths, bytes per vector | vectors in RAM | **whole index in RAM** | on disk | best recall@10 on clustered data |
 |---|---:|---:|---:|---:|---:|
 | IVF, float32 | | 512 | 658 | 0 | 1.000 |
-| IVF, int8 | | 128 | **274** | 0 | 0.967 |
-| IVF-PQ, `"int8"` (default) | 20 | 128 | **295** | 0 | 0.965 |
-| IVF-PQ, `"float32"` | 20 | 512 | 679 | 0 | 0.998 |
-| IVF-PQ, `"int8"` on the disk | 20 | 0 | **146** | 149 | 0.965 |
-| IVF-PQ, `"float32"` on the disk | 20 | 0 | **146** | 533 | 0.998 |
-| IVF-PQ, `"none"` | 20 | 0 | **167** | 0 | 0.313 |
+| IVF, int8 | | 128 | **274** | 0 | 0.970 |
+| IVF-PQ, `"int8"` (default) | 20 | 128 | **295** | 0 | 0.969 |
+| IVF-PQ, `"float32"` | 20 | 512 | 679 | 0 | 0.999 |
+| IVF-PQ, `"int8"` on the disk | 20 | 0 | **146** | 149 | 0.969 |
+| IVF-PQ, `"float32"` on the disk | 20 | 0 | **146** | 533 | 0.999 |
+| IVF-PQ, `"none"` | 20 | 0 | **167** | 0 | 0.310 |
 
 - **So 20 bytes per vector are the codes, not the index.** With the vectors on the disk the whole index keeps 14.6 MB in RAM for 100K
   vectors, 146 bytes per vector. That is 1.9 times less than IVF with int8, not 6 times. Where they go:
@@ -1288,33 +1313,33 @@ has run. Recalls and memory are reliable.
   finds a vector by its id, for adding, deleting and reading one; searches and filters do not use it.
 - **Any index can keep its vectors on the disk** (step 20). IVF with int8 would then need 12.4 MB of RAM (counted), less than IVF-PQ. But it has
   to read every vector that it scans, and IVF-PQ only the 500 that it re-ranks. The times were not compared.
-- **At equal recall it is not faster than IVF with int8 could be** (E16, 100K, rough times). On clustered data, recall 0.95: 0.31 ms for both.
-  On random data, recall 0.50 and 0.70: half the time of our IVF. But that half comes from the layout, not from the codes: if IVF kept
-  its int8 vectors in the order of the cells too, it would be as fast. One scanned vector is up to 1.9 times cheaper with
-  codes, but IVF-PQ has to scan more cells for the same recall.
+- **At equal recall it is not faster than IVF with int8 could be.** On clustered data, recall 0.95: 0.19 ms, IVF with int8 0.18.
+  On random data, recall 0.50 and 0.70: 0.43 and 0.77 ms, IVF with int8 0.96 and 1.64. But that factor of 2 comes from the layout, not from the codes: if IVF
+  kept its int8 vectors in the order of the cells too, it would need about 0.41 and 0.77 ms. One scanned vector is up to 2.1 times cheaper with
+  codes, but IVF-PQ has to scan more cells for the same recall. A recall of 0.90 on random data is out of its reach.
 - **So when to use it?** If the vectors do not fit into RAM: with the vectors on the disk, or without them (then with a low recall). With 100K vectors that
   fit easily, IVF with int8 is simpler, smaller and as good. We expect more from PQ with millions of vectors, where a search scans more
   of them; that is not measured.
 - **Codes of residuals** (vector minus centroid of its cell), not of whole vectors. On clustered data the mean squared rounding error is
   10.5 instead of 27.3, and with `rerank` = 100 the recall is 0.83 instead of 0.39. On random data it is hardly better (0.38, 0.36),
-  because no centroid is near.
+  because no centroid is near. (A trial with 300 queries.)
 - **One table per query, not one per cell.** With x' = c + r' for the rounded vector, ||q - x'||^2 = ||q||^2 - 2 q.c - 2 q.r' + ||x'||^2. Only
   q.r' needs the table, and it does not depend on the cell. ||x'||^2 is stored, 4 bytes per vector. Cosine and dot use the same parts.
 - **The codes are kept in the order of the cells.** So a cell is one piece of memory, and nothing has to be sorted or collected. That made a
-  search 1.8 to 2.7 times faster (rough). The price: every add and every delete puts all codes in order again, O(N m), so add in batches.
+  search 1.8 to 2.7 times faster in a trial. The price: every add and every delete puts all codes in order again, O(N m), so add in batches.
 - **`rerank` must be larger than k to change the recall.** With `rerank` = k the same vectors are only put in another order. A smaller number
   counts as k, so that all distances of a result are of the same kind. `rerank` = 0 returns the distances by the codes.
 - **`storage="none"` with `rerank` > 0 is an error,** in the constructor, when setting `index.rerank`, and in a search. The message says
   what to do. Quietly not re-ranking would give a recall of 0.31 to somebody who asked for 0.97. If `rerank` is not given, it is 0.
 - **Vectors on the disk:** `load(path, mmap=True)`. The codes are read into memory, and the lists and the id lookup are made there; the
-  other arrays stay on the disk. 100K vectors, whole index, rough times:
+  other arrays stay on the disk. 100K vectors, whole index:
 
-| vectors for re-ranking | RAM, MB | disk, MB | first query, files cold (rough) | first query, files warm (rough) | later queries (rough) |
+| vectors for re-ranking | RAM, MB | disk, MB | first query, files cold | first query, files warm | later queries |
 |---|---:|---:|---:|---:|---:|
-| int8 in RAM | 29.5 | 0 | 0.7 ms | 0.7 ms | 0.33 ms |
-| int8 on the disk | 14.6 | 14.9 | 28 ms | 1.8 ms | 0.34 ms |
-| float32 in RAM | 67.9 | 0 | 0.7 ms | 0.7 ms | 0.35 ms |
-| float32 on the disk | 14.6 | 53.3 | 87 ms | 3.1 ms | 0.35 ms |
+| int8 in RAM | 29.5 | 0 | 0.4 ms | 0.4 ms | 0.18 ms |
+| int8 on the disk | 14.6 | 14.9 | 15 ms | 0.9 ms | 0.18 ms |
+| float32 in RAM | 67.9 | 0 | 0.4 ms | 0.4 ms | 0.20 ms |
+| float32 on the disk | 14.6 | 53.3 | 75 ms | 1.5 ms | 0.20 ms |
 
   "Warm" means that the files are in the system's cache, which is RAM as well, but RAM that the system can take back. `nbytes` counts
   mapped arrays in full, as for every index. The first `add` copies the vectors into RAM (step 20).
@@ -1322,7 +1347,7 @@ has run. Recalls and memory are reliable.
   pass are scored, so that the distances are of the same kind as without the filter.
 - **IVFIndex can store int8 now** (`storage="int8"`), which this comparison needed. Its cells are found with the exact vectors.
 
-**Later improvement, not done now:** IVFIndex could keep its vectors in the order of the cells, as IVF-PQ keeps its codes. In a trial that made
-int8 searches 1.4 to 2.1 times faster (rough, E16). It would change how rows, deletes and saved files work, so it is a step of its own.
+**Later improvement, not done now:** IVFIndex could keep its vectors in the order of the cells, as IVF-PQ keeps its codes. In E16 that made
+int8 searches 1.4 to 2.3 times faster. It would change how rows, deletes and saved files work, so it is a step of its own.
 
 Not done either: OPQ (rotating the vectors before cutting them), and more than one table lookup at a time with SIMD instructions.

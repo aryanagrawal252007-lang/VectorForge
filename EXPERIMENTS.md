@@ -1298,8 +1298,92 @@ threads or OpenBLAS's own threads serve brute force better, and what if both are
 1 and 2 were informed by a small test on this laptop: 8 equal jobs in compiled code without the GIL ran 4.0
 times faster with 4 threads and 4.7 times with 8, and 8 matrix multiplies 2.8 and 3.3 times. 3 to 8 are blind.
 
-**Results.** Not measured yet: only a quick trial of the script on 2K vectors was run. `python benchmarks/bench_threads.py`
-(about 2 min) writes them.
+**Setup.** Clustered data (100 clusters), 10K and 100K x 128, seed 0, l2, k = 10, 1,000 queries, every index with its default settings,
+OpenBLAS with 1 thread except in Result 4. This processor has 4 fast and 8 slow cores. "Own cores" means that t threads may use one
+logical CPU of each of the t fastest cores, so 8 threads get 4 fast and 4 slow ones. "All CPUs" leaves the choice to the operating
+system. "Cores alone" is a compiled loop that needs no memory: the most that t threads can gain on these cores. Medians of 5 runs that take turns.
+
+**Command.** `python benchmarks/bench_threads.py` (184 s) → `benchmarks/results/threads.csv`, `threads_latency.csv`,
+`threads_build.csv`, `threads_blas.csv`, `benchmarks/plots/threads.png`.
+
+**Result 1: one batch of 1,000 queries,** queries per second (against 1 thread):
+
+| N | index | 1 thread | 2 threads | 4 threads | 8 threads |
+|---:|---|---:|---:|---:|---:|
+| 10,000 | brute force | 14,750 | 27,639 (1.87x) | 48,576 (3.29x) | 54,218 (3.68x) |
+| 10,000 | IVF | 8,161 | 12,416 (1.52x) | 13,746 (1.68x) | 2,410 (**0.30x**) |
+| 10,000 | HNSW | 34,559 | 67,133 (1.94x) | 118,772 (3.44x) | 154,568 (4.47x) |
+| 100,000 | brute force | 1,324 | 2,424 (1.83x) | 3,893 (2.94x) | 4,473 (3.38x) |
+| 100,000 | IVF | 3,112 | 5,753 (1.85x) | 8,407 (2.70x) | 1,281 (**0.41x**) |
+| 100,000 | HNSW | 10,060 | 18,977 (1.89x) | 34,806 (3.46x) | 37,773 (3.75x) |
+| | cores alone | | (1.98x) | (3.90x) | (5.50x) |
+
+That is with own cores. If the operating system places the threads, 4 threads gain less: 2.74x, 2.30x and 2.54x at 100K.
+
+**Result 2: single queries, while all threads search,** N = 100,000: mean ms per query / queries per second of all threads together.
+
+| index | 1 thread | 2 threads | 4 threads | 8 threads |
+|---|---:|---:|---:|---:|
+| brute force | 2.82 / 354 | 3.22 / 621 | 4.02 / 996 | 17.7 / 448 |
+| IVF | 0.351 / 2,843 | 0.389 / 5,124 | 0.641 / 6,226 | 7.54 / 1,059 |
+| HNSW | 0.119 / 8,384 | 0.120 / 16,637 | 0.133 / 29,825 | 1.87 / 4,260 |
+
+**Result 3: building IVF,** N = 100,000, seconds. Only the assignment is split.
+
+| threads | seeding | assignment | update | rest | total | Amdahl, equal cores | with the real cores |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2.142 | 1.103 | 0.201 | 0.055 | 3.500 | 3.500 | 3.500 |
+| 2 | 2.144 | 0.579 | 0.205 | 0.054 | 2.981 | 2.948 | 2.954 |
+| 4 | 2.146 | 0.378 | 0.227 | 0.058 | 2.808 | 2.672 | 2.680 |
+| 8 | 2.136 | 0.408 | 0.290 | 0.058 | 2.891 | 2.535 | 2.597 |
+
+**Result 4: whose threads?** Brute force, N = 100,000, queries per second. For OpenBLAS alone it is the best of three chunk sizes
+(32, 128 and 1,000 queries).
+
+| threads | ours | OpenBLAS's | both |
+|---:|---:|---:|---:|
+| 2 | 2,424 | 1,728 | 1,642 |
+| 4 | 3,893 | 1,684 | 2,229 |
+| 8 | 4,473 | 1,179 | 2,214 |
+
+On one thread, chunks of 32 and 128 queries are equally fast (1,322 and 1,281 queries per second). All 1,000 in one chunk: 207.
+
+**Against the predictions.**
+
+1. *Just missed.* 3.46x with 4 threads and 3.75x with 8 at 100K. At 10K it is 3.44x and 4.47x.
+2. *Right.* 2.94x and 3.38x.
+3. *Wrong.* 2.70x with 4 threads at 100K, so Python's share is smaller than I thought. And 8 threads are not just "no better": they are 2.4 times
+   *slower* than one.
+4. *Right.* The script compares every answer with that of one thread, bit for bit, and so do the tests.
+5. *Right, but far too low.* With 8 threads one query takes 6 times as long with brute force, 21 times with IVF and 16 times with HNSW.
+6. *Right for 4 threads* (5% above Amdahl's law), *wrong for 8:* the law promises a gain of 1.38x and we get 1.21x. That is 14% too
+   much and not 25%, because the part that is split is small by then.
+7. *Right.* 1.25x. Choosing the first centroids takes 61% of the time and is not split.
+8. *Right.* Ours are 1.4, 2.3 and 3.8 times faster than OpenBLAS's. Both at once are slower than ours alone.
+
+**What it shows.**
+
+- **Use at most as many threads as there are fast cores: 4 here.** For a batch, 8 threads add at most 15% to brute force and 9% to HNSW at 100K,
+  and they ruin IVF. For single queries from many threads, 8 are worse than 4 for every index, and for IVF and HNSW worse than 1. That matters
+  for the REST API (step 29), where every request is a single query.
+- **Why 8 threads can be slower than 1.** IVF runs Python code for every query, and only the thread that holds the GIL can do that. A separate
+  test, not part of the script and with a browser open (so rough), changed only the cores or Python's switch interval, the time after which a waiting
+  thread may ask for the GIL. IVF, 100K, one batch, queries per second:
+
+| threads and cores | switch interval 5 ms (Python's default) | 0.05 ms |
+|---|---:|---:|
+| 1 thread | 3,310 | 3,301 |
+| 4 threads, 4 fast cores | 8,040 | 8,194 |
+| 8 threads, 4 fast and 4 slow cores | 1,257 | 2,934 |
+| 8 threads, only the 4 fast cores | 5,906 | 6,150 |
+
+  So the slow cores make most of the difference: the same 8 threads are 4.7 times faster without them. The waiting for the GIL adds to it, because
+  a shorter interval helps much only there. This fits a slow core that holds the GIL while the fast ones wait, but the test does not prove it.
+- **HNSW gains the most from threads,** because a whole chunk of queries is one compiled call without the GIL. Brute force is limited by reading
+  memory.
+
+**Limits.** One processor with two kinds of cores; with equal cores 8 threads may do much better. One dataset and one seed. LSH, PQ and IVF-PQ were
+not measured; IVF-PQ has the same kind of Python loop as IVF.
 
 ## E13. LSH: tables, bits and multi-probe (step 24)
 
@@ -1519,8 +1603,8 @@ brute force and for HNSW?
 1 is arithmetic and 3 is counting. 2, 4 (only 100K) and 9 were informed by a trial with NumPy on 200 queries, with a
 browser open. 5 to 8 are guesses.
 
-**Trials** (clustered and random data at 100K, 200 to 500 queries, a browser open: the recalls are reliable, the times are
-rough). Brute force on codes, recall@10 against float32:
+**Trials of what we did not choose** (100K, 200 to 500 queries, not part of the script). Brute force on codes, recall@10; the first two rows
+are the finished version on the same queries:
 
 | what | clustered | random |
 |---|---:|---:|
@@ -1529,13 +1613,86 @@ rough). Brute force on codes, recall@10 against float32:
 | cosine, without dividing by the rounded vector's length | 0.946 | 0.979 |
 | l2, one range for all dimensions | 0.965 | |
 | l2, 4 bits instead of 8 | 0.613 | |
-| l2, ranges stretched by one vector with the value 100 in every dimension | 0.707 | |
 
-For l2, all true top 10 were among the int8 top 20 on both datasets. All dot products of one query with 100K vectors take
-about 0.7 ms with codes and 2.4 ms with float32; with 32 queries at a time it is 0.41 and 0.36 ms per query.
+**Setup.** Clustered (100 clusters) and random data, 10K and 100K x 128, seed 0, l2, k = 10, 1,000 queries. One thread for everything, on one
+performance core. float32 and int8 are timed one right after the other. Brute force with float32: 2.812 ms before and 2.793 after the run.
 
-**Results.** Not measured yet: only the trials above, and a quick run of the script on 2K vectors. Nothing is known yet about
-HNSW on codes at 100K (predictions 6 to 8). `python benchmarks/bench_int8.py` writes the results (roughly 2 min).
+**Command.** `python benchmarks/bench_int8.py` (206 s) → `benchmarks/results/int8.csv`, `int8_scan.csv`, `int8_recall.csv`,
+`benchmarks/plots/int8.png`.
+
+**Result 1: brute force,** float32 / int8:
+
+| data | N | recall@10 | ms, one at a time | faster | ms, 32 at a time | faster | MB, whole index |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| clustered | 10,000 | 1.000 / 0.981 | 0.208 / 0.157 | 1.3x | 0.068 / 0.074 | 0.9x | 6.2 / 2.3 |
+| clustered | 100,000 | 1.000 / 0.970 | 2.812 / 1.147 | 2.5x | 0.756 / 0.797 | 0.9x | 64.0 / 25.6 |
+| random | 10,000 | 1.000 / 0.982 | 0.193 / 0.155 | 1.2x | 0.067 / 0.074 | 0.9x | 6.2 / 2.3 |
+| random | 100,000 | 1.000 / 0.978 | 2.742 / 1.146 | 2.4x | 0.723 / 0.761 | 1.0x | 64.0 / 25.6 |
+
+**Result 2: HNSW, 100,000 vectors,** float32 / int8. Whole index 79.3 / 40.9 MB. Building: 14.49 / 12.06 s (clustered), 50.76 / 48.66 s (random).
+
+| ef_search | clustered: recall@10 | ms | int8 takes | random: recall@10 | ms | int8 takes |
+|---:|---:|---:|---:|---:|---:|---:|
+| 10 | 0.658 / 0.656 | 0.061 / 0.046 | -24% | 0.155 / 0.151 | 0.067 / 0.056 | -17% |
+| 20 | 0.818 / 0.816 | 0.075 / 0.059 | -20% | 0.247 / 0.240 | 0.100 / 0.079 | -21% |
+| 50 | 0.957 / 0.938 | 0.117 / 0.089 | -24% | 0.402 / 0.404 | 0.187 / 0.141 | -25% |
+| 100 | 0.992 / 0.965 | 0.161 / 0.122 | -24% | 0.552 / 0.556 | 0.314 / 0.242 | -23% |
+| 200 | 0.998 / 0.970 | 0.224 / 0.175 | -22% | 0.696 / 0.699 | 0.604 / 0.445 | -26% |
+| 400 | 1.000 / 0.970 | 0.318 / 0.261 | -18% | 0.818 / 0.818 | 1.211 / 0.910 | -25% |
+
+At 10K, where float32 vectors fit into the cache, int8 takes only 4 to 10% less time.
+
+**Result 3: all dot products with 100,000 vectors,** ms per query. BLAS cannot multiply bytes, so there are two ways to use codes.
+
+| queries at a time | float32 | int8, compiled loop | int8, decoded in blocks |
+|---:|---:|---:|---:|
+| 1 | 2.332 | 0.688 | 2.027 |
+| 4 | 1.210 | 0.695 | 1.475 |
+| 8 | 0.737 | 0.705 | 0.866 |
+| 16 | 0.488 | 0.723 | 0.549 |
+| 32 | 0.357 | 0.711 | 0.414 |
+
+The loop wins up to 8 queries and the blocks from 16 on, which confirms the switch in `flat._code_dots`.
+
+**Result 4: brute force on codes, 100,000 vectors:**
+
+| data | metric | recall@10 | true top 10 among the int8 top 20 |
+|---|---|---:|---:|
+| clustered | l2 | 0.970 | 1.000 |
+| clustered | cosine | 0.969 | 1.000 |
+| clustered | dot | 0.976 | 1.000 |
+| clustered | l2, one more vector with the value 100 in every dimension | 0.698 | 0.903 |
+| random | l2 | 0.978 | 1.000 |
+| random | cosine | 0.980 | 1.000 |
+| random | dot | 0.979 | 1.000 |
+
+The largest rounding error is 0.5000 steps, the root mean square 0.2886.
+
+**Against the predictions.**
+
+1. *Right.* 0.5000 and 0.2886 steps (1 / sqrt(12) = 0.2887).
+2. *Right.* 0.970 and 0.978, and all true top 10 are in the int8 top 20.
+3. *Right.* 25.6 and 40.9 MB.
+4. *Right.* 2.5 and 2.4 times faster at 100K, 1.3 and 1.2 times at 10K.
+5. *Right.* 0.9 and 1.0 times: no gain.
+6. *Right, but only just.* With ef_search 50 the recall is 0.019 lower (0.02 allowed). It ends at 0.970, exactly the recall of int8 brute force.
+7. *Right.* 17 to 26% less time.
+8. *Wrong.* Building is not slower but faster: 17% on clustered and 4% on random data. Converting two vectors back seems to cost less than
+   reading a quarter of the memory saves. That reason is a guess, it was not measured.
+9. *Right.* 0.698.
+
+**What it shows.**
+
+- **int8 costs about 3 of 100 neighbours and saves 2.5 times the memory of brute force, 1.9 times that of HNSW.** One query at a time also gets
+  faster, because less memory is read. Many queries at a time do not.
+- **For HNSW, compare at equal recall.** On clustered data int8 is faster up to a recall of about 0.95. There float32 with ef_search 50 (0.957 in 0.117 ms) and
+  int8 with 100 (0.965 in 0.122 ms) meet. Above 0.97 only float32 gets there.
+- **The rounding does not hurt the graph.** Measured against int8 brute force, HNSW on codes has the recall that float32 has against the true
+  neighbours (0.962 and 0.957 with ef_search 50). What is lost is lost by the distances.
+- **The lost neighbours are close:** all of them are in the int8 top 20. Scoring those 20 again with exact vectors would bring them back.
+
+**Limits.** One seed and two synthetic datasets, whose dimensions all have similar ranges. One extreme vector is enough to lose 27 more
+of 100 neighbours, so real data has to be checked for outliers (step 30).
 
 ## E15. Product Quantization: bytes per vector and training size (step 26)
 
@@ -1570,8 +1727,13 @@ query's own cluster, without looking at them.
     500, m = 4 (0.65 in the trial) is only a little better than chance. Among the best 100, m = 16 is about 4 times better
     than chance (0.42 against 0.10).
 
-**Trials** (100K, a browser open: recalls and memory are reliable, times are rough). The finished index with its default settings,
-1,000 queries; the share of the true top 10 among the best 10, 100, 500 and 1,000:
+**Setup.** 100K x 128, clustered (100 clusters) and random, seed 0, l2, k = 10, 1,000 queries. One thread for everything, on one performance core.
+Brute force with float32: 2.796 ms before and 2.754 after on clustered data, 2.778 and 2.759 on random data.
+
+**Command.** `python benchmarks/bench_pq.py` (150 s) → `benchmarks/results/pq.csv`, `pq_training.csv`, `benchmarks/plots/pq.png`.
+
+**Result 1: recall,** the share of the true top 10 among the best 10, 100, 500 and 1,000, and the correlation of the estimated distances with
+the true ones:
 
 | data | m | best 10 (recall@10) | best 100 | best 500 | best 1,000 | correlation, all | among the 1,000 nearest |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1590,8 +1752,24 @@ query's own cluster, without looking at them.
   enough: 0.989 without looking at a single vector. Among the best 500, m = 4 (0.66) and m = 8 (0.70) are only a little better
   than chance (0.50). The best 100 show the difference: 0.38 for m = 16 and 0.85 for m = 32, against 0.10.
 - *On random data PQ is far better than chance at every depth,* because there is no cluster that gives the answer away.
+- *A correlation above 0.9 does not mean a good index.* On clustered data m = 16 has 0.94, and a recall of 0.07. The
+  correlation mostly says that PQ knows which cluster is near. The order inside a cluster decides the recall.
+- *On random data the check "above 0.9" fails* for m = 4, 8 and 16.
 
-Memory in MB, 100K vectors, clustered:
+**Result 2: time and building** (clustered / random):
+
+| index | ms, one query at a time | faster than float32 | ms per query, 32 at a time | build s |
+|---|---:|---:|---:|---:|
+| float32 | 2.796 / 2.778 | 1.0x | 0.767 / 0.722 | 0.04 / 0.03 |
+| int8 | 1.136 / 1.100 | 2.5x / 2.5x | 0.812 / 0.763 | 0.06 / 0.05 |
+| PQ, m = 4 | 0.549 / 0.498 | 5.1x / 5.6x | 0.543 / 0.492 | 0.75 / 0.98 |
+| PQ, m = 8 | 0.651 / 0.622 | 4.3x / 4.5x | 0.637 / 0.607 | 1.24 / 1.79 |
+| PQ, m = 16 | 0.873 / 0.854 | 3.2x / 3.3x | 0.845 / 0.824 | 2.75 / 3.22 |
+| PQ, m = 32 | 1.321 / 1.301 | 2.1x / 2.1x | 1.289 / 1.271 | 6.04 / 5.97 |
+
+That is 0.028 ms per byte of code plus about 0.44 ms that do not depend on m.
+
+**Result 3: memory in MB,** 100K vectors, clustered:
 
 | index | whole | codes | codebooks | ids, lengths, id -> row dict | original vectors kept |
 |---|---:|---:|---:|---:|---:|
@@ -1603,6 +1781,18 @@ Memory in MB, 100K vectors, clustered:
 
 The codes are 32 times smaller than the vectors at m = 16, but the whole index only 4.4 times: 88% of it are the ids.
 
+**Result 4: training vectors,** m = 16 (clustered / random):
+
+| training vectors | recall@10 | among the best 500 | correlation, all | build s |
+|---:|---:|---:|---:|---:|
+| 256 | 0.088 / 0.131 | 0.909 / 0.716 | 0.880 / 0.766 | 0.70 / 0.71 |
+| 1,024 | 0.076 / 0.136 | 0.896 / 0.723 | 0.927 / 0.769 | 0.82 / 0.83 |
+| 2,560 | 0.072 / 0.129 | 0.888 / 0.732 | 0.935 / 0.768 | 1.12 / 1.15 |
+| 10,240 (default) | 0.070 / 0.137 | 0.880 / 0.737 | 0.939 / 0.763 | 2.90 / 3.25 |
+| 25,600 | 0.077 / 0.140 | 0.883 / 0.741 | 0.940 / 0.760 | 6.57 / 6.74 |
+
+**Trials that the script does not repeat** (100K, a browser open: recalls are reliable, times are rough).
+
 Re-ranking the best 500 of m = 16 with better vectors, for step 27 (clustered, 300 queries, one at a time; PQ alone has a recall of
 0.074 on them, and the 500 hold 0.877 of the true top 10):
 
@@ -1613,17 +1803,37 @@ Re-ranking the best 500 of m = 16 with better vectors, for step 27 (clustered, 3
 | disk (memory-mapped), already in the system's cache | 0.877 | 0.06 | 51.2 on disk |
 | disk, not in the cache (the first 40 queries only, so another recall) | 0.870 | 50 | 51.2 on disk |
 
-- *A correlation above 0.9 does not mean a good index.* On clustered data m = 16 has 0.94, and a recall of 0.07. The
-  correlation mostly says that PQ knows which cluster is near. The order inside a cluster decides the recall.
-- *On random data the check "above 0.9" fails* for m = 4, 8 and 16.
-- *Training vectors, m = 16, clustered* (500 queries, up to 25 rounds): 2,560 give a recall of 0.077, 10,240 give 0.078,
-  25,600 give 0.073 and 65,536 give 0.077, in 0.5, 3.2, 6.8 and 15.7 s. Hence the default of 10,240.
+- *65,536 training vectors* (m = 16, clustered, 500 queries) give a recall of 0.077 in 15.7 s, and 10,240 give 0.078 in 3.2 s.
 - *Cosine, m = 16* (200 queries), with and without dividing by the rounded vector's length: 0.081 and 0.062 on clustered
   data, 0.188 and 0.181 on random data. The lengths are 0.81 to 1.01 and 0.71 to 0.94.
-- The scan of 100K codes takes about 0.03 ms per byte, plus 0.05 to 0.23 ms to make the tables in NumPy.
 
-**Results.** Not measured yet: only the trials above, and a quick run of the script on 4K vectors. `python
-benchmarks/bench_pq.py` writes the results (roughly 3 min).
+**Against the predictions.**
+
+1. *Right.* 14.57 MB at m = 16, 4.4 times less than Flat.
+2. *Right.* 0.070 and 0.137 at m = 16, 0.307 and 0.427 at m = 32.
+3. *Right.* At least 0.931 on clustered data, and only m = 32 is above 0.9 on random data. Among the 1,000 nearest it is 0.15 to 0.83.
+4. *Right.* 0.880.
+5. *Right per byte, wrong about the rest.* 0.028 ms per byte, but the part that does not depend on m takes 0.44 ms and not 0.1. So m = 16 is 3.2 times
+   faster than float32, not 4 to 5 times, and 1.3 times faster than int8, not equal. I had counted the tables only. Every index also has to
+   pick the best 10 of 100,000 distances: int8 brute force spends 0.46 ms outside its dot products too (E14: 1.147 - 0.688).
+6. *Right.* 32 at a time save 1 to 4%, and at m = 16 PQ is then slower than float32 (0.845 against 0.767 ms).
+7. *Right.* 25,600 give 0.007 and 0.003 more than 10,240.
+8. *Partly.* The build time grows with the training vectors, but not in proportion, because about 0.7 s do not depend on them. It grows more slowly than m on
+   random data (6.1 times for 8 times the m), but not on clustered data (8.0 times).
+9. *Right.* 0.100, 0.501 and 0.989.
+10. *Right.* 0.996 against 0.989 among the best 1,000, 0.657 against 0.501 among the best 500 for m = 4, and 3.8 times chance among the
+    best 100 for m = 16.
+
+**What it shows.**
+
+- **PQ alone is not an index to use on this data.** It is a fast and small first step. How good it is as one shows in the best 100 or
+  500, not in recall@10 or in the correlation.
+- **With 100K vectors the codes are no longer the problem:** half of the time at m = 16 does not depend on them, and 88% of the memory are ids.
+- **256 training vectors are as good as 10,240 here,** although every one of them is then a centroid of its own. On clustered data they are even slightly
+  better in recall, while the correlation is worse. Inside a cluster our synthetic data has no structure to learn. The default stays at
+  10,240, because real data may have more; to be tested at step 30.
+
+**Limits.** One seed, two synthetic datasets and one size.
 
 ## E16. IVF-PQ with re-ranking, against IVF with int8 (step 27)
 
@@ -1649,95 +1859,137 @@ and on disk?
 
 1 is counting. 2, 3 (at 100), 5 and 8 were informed by trials with 300 queries. 6 and 7 are estimates from the times in E14 and E15.
 
-**Trials** (100K, 300 queries on clustered and 150 on random data, on battery and with a browser open: recalls and memory are reliable,
-all times below are rough until the full benchmark has run, and about 1.5 times those on mains power).
-
-*First: the layout.* In the first version the codes were in the order of the rows, like the vectors in IVF. Scanning 100,000 of them took
-6.3 ms, although looking them up took only 0.9: 1.9 ms went into sorting the row numbers and 2.2 into collecting codes and lengths from
-all over the memory. Now the codes are kept in the order of the cells, and before re-ranking the candidates are chosen but not sorted:
+**A trial that the script does not repeat: the layout** (300 queries on clustered and 150 on random data, on battery and with a browser open, so
+the times are rough and only their ratio counts). In the first version the codes were in the order of the rows, like the vectors in IVF. Scanning
+100,000 of them took 6.3 ms, although looking them up took only 0.9: 1.9 ms went into sorting the row numbers and 2.2 into collecting codes and
+lengths from all over the memory. Now the codes are kept in the order of the cells, and before re-ranking the candidates are chosen but not sorted:
 
 | ms, rough | before | codes in cell order |
 |---|---:|---:|
 | clustered, nprobe 4 (1,607 scanned), `rerank` 500 | 0.57 ms | 0.32 ms |
 | random, nprobe 256 (100,000 scanned), `rerank` 500 | 6.3 ms | 2.3 ms |
 
-All numbers below are from the version with the codes in cell order.
+Everything below was measured with the codes in cell order.
 
-*Recall@10 by `rerank`,* the candidates scored again with int8 or with float32:
+**Setup.** 100K x 128, clustered (100 clusters) and random, seed 0, l2, k = 10, 256 cells for every IVF, m = 16. 1,000 queries, or 300 on random data,
+each asked alone. One thread for everything, on one performance core. Brute force with float32: 2.79 ms before and 2.75 after on clustered
+data, 2.78 and 2.85 on random data.
 
-| data | nprobe | vectors for re-ranking | 0 | 10 | 50 | 100 | 500 | IVF without PQ |
+**Command.** `python benchmarks/bench_ivf_pq.py` (296 s) → `benchmarks/results/ivf_pq.csv`, `ivf_pq_equal.csv`, `ivf_pq_layout.csv`,
+`ivf_pq_memory.csv`, `ivf_pq_disk.csv`, `benchmarks/plots/ivf_pq.png`.
+
+**Result 1: `rerank`,** the candidates scored again with int8 / with float32. The last row is IVF without PQ, with vectors of the same kind.
+
+| `rerank` | clustered, nprobe 4: recall@10 | ms | random, nprobe 64: recall@10 | ms |
+|---:|---:|---:|---:|---:|
+| 0 | 0.310 / 0.310 | 0.144 / 0.139 | 0.146 / 0.146 | 0.436 / 0.430 |
+| 10 | 0.310 / 0.310 | 0.131 / 0.128 | 0.146 / 0.146 | 0.423 / 0.421 |
+| 50 | 0.690 / 0.691 | 0.135 / 0.135 | 0.305 / 0.305 | 0.424 / 0.419 |
+| 100 | 0.844 / 0.849 | 0.140 / 0.139 | 0.389 / 0.389 | 0.433 / 0.426 |
+| 500 (default) | 0.969 / 0.999 | 0.185 / 0.199 | 0.556 / 0.556 | 0.473 / 0.476 |
+| IVF | 0.970 / 1.000 | 0.185 / 0.263 | 0.618 / 0.618 | 1.306 / 3.429 |
+
+**Result 2: equal recall.** The smallest nprobe that reaches the target; for IVF-PQ with the `rerank` that is then fastest.
+
+| data | recall at least | index | nprobe | `rerank` | recall | vectors scanned | ms | against IVF, int8 |
 |---|---:|---|---:|---:|---:|---:|---:|---:|
-| clustered | 4 | int8 | 0.313 | 0.313 | 0.695 | 0.836 | 0.965 | 0.967 |
-| clustered | 4 | float32 | 0.313 | 0.313 | 0.696 | 0.842 | 0.998 | 1.000 |
-| random | 64 | int8 | 0.137 | | | 0.373 | 0.535 | 0.592 |
-| random | 64 | float32 | 0.137 | | | 0.373 | 0.535 | 0.592 |
+| clustered | 0.80 | IVF, float32 | 2 | | 0.877 | 865 | 0.198 | 1.25x |
+| | | IVF, int8 | 2 | | 0.860 | 865 | 0.158 | 1.00x |
+| | | IVF-PQ, int8 | 3 | 100 | 0.835 | 1,221 | 0.148 | 0.94x |
+| | | IVF-PQ, float32 | 3 | 100 | 0.840 | 1,221 | 0.138 | 0.88x |
+| clustered | 0.95 | IVF, float32 | 3 | | 0.983 | 1,221 | 0.239 | 1.30x |
+| | | IVF, int8 | 3 | | 0.956 | 1,221 | 0.184 | 1.00x |
+| | | IVF-PQ, int8 | 3 | 500 | 0.956 | 1,221 | 0.189 | 1.03x |
+| | | IVF-PQ, float32 | 3 | 500 | 0.982 | 1,221 | 0.202 | 1.10x |
+| random | 0.50 | IVF, float32 | 43 | | 0.501 | 16,842 | 2.125 | 2.22x |
+| | | IVF, int8 | 43 | | 0.501 | 16,842 | 0.956 | 1.00x |
+| | | IVF-PQ, int8 | 52 | 500 | 0.503 | 20,368 | 0.434 | 0.45x |
+| | | IVF-PQ, float32 | 52 | 500 | 0.503 | 20,368 | 0.442 | 0.46x |
+| random | 0.70 | IVF, float32 | 83 | | 0.701 | 32,497 | 4.100 | 2.50x |
+| | | IVF, int8 | 83 | | 0.701 | 32,497 | 1.641 | 1.00x |
+| | | IVF-PQ, int8 | 124 | 500 | 0.701 | 48,542 | 0.767 | 0.47x |
+| | | IVF-PQ, float32 | 124 | 500 | 0.701 | 48,542 | 0.761 | 0.46x |
+| random | 0.90 | IVF, float32 | 153 | | 0.902 | 59,878 | 6.523 | 2.40x |
+| | | IVF, int8 | 156 | | 0.900 | 61,054 | 2.714 | 1.00x |
+| | | IVF-PQ | not reached | | | | | |
 
-*Equal recall:* the smallest nprobe that reaches the target; for IVF-PQ with the `rerank` that is then fastest.
+0.90 on clustered data gives the same settings as 0.95; timed again, IVF-PQ with int8 is then at 1.07x and not 1.03x, so differences of a few percent mean
+nothing. On random data IVF-PQ has a recall of 0.785 with all cells and `rerank` 500, so it cannot reach 0.90.
 
-| data | recall at least | index | nprobe | `rerank` | recall | vectors scanned | ms (rough) | against IVF, int8 (rough) |
-|---|---:|---|---:|---:|---:|---:|---:|---:|
-| clustered | 0.80 | IVF, float32 | 2 | | 0.856 | 849 | 0.334 | 1.27x |
-| | | IVF, int8 | 2 | | 0.837 | 849 | 0.262 | 1.00x |
-| | | IVF-PQ, int8 | 3 | 100 | 0.826 | 1,213 | 0.238 | 0.91x |
-| | | IVF-PQ, float32 | 3 | 100 | 0.832 | 1,213 | 0.232 | 0.89x |
-| clustered | 0.95 | IVF, float32 | 3 | | 0.982 | 1,213 | 0.406 | 1.32x |
-| | | IVF, int8 | 3 | | 0.952 | 1,213 | 0.307 | 1.00x |
-| | | IVF-PQ, int8 | 3 | 500 | 0.951 | 1,213 | 0.312 | 1.02x |
-| | | IVF-PQ, float32 | 3 | 500 | 0.981 | 1,213 | 0.334 | 1.09x |
-| random | 0.50 | IVF, float32 | 47 | | 0.505 | 18,403 | 3.50 | 2.12x |
-| | | IVF, int8 | 47 | | 0.505 | 18,403 | 1.65 | 1.00x |
-| | | IVF-PQ, int8 | 56 | 500 | 0.501 | 21,935 | 0.78 | 0.47x |
-| | | IVF-PQ, float32 | 56 | 500 | 0.501 | 21,935 | 0.79 | 0.48x |
-| random | 0.70 | IVF, float32 | 88 | | 0.703 | 34,457 | 6.15 | 2.30x |
-| | | IVF, int8 | 88 | | 0.703 | 34,457 | 2.67 | 1.00x |
-| | | IVF-PQ, int8 | 125 | 500 | 0.700 | 48,945 | 1.34 | 0.50x |
-| | | IVF-PQ, float32 | 125 | 500 | 0.700 | 48,945 | 1.33 | 0.50x |
-
-0.90 on clustered data gives the same settings as 0.95. On random data IVF-PQ does not reach 0.90: with all cells and `rerank` 500 it has 0.79.
-
-*Is that PQ, or the layout?* IVF keeps its vectors in the order in which they were added. The third column is a function written only for
-this comparison, with the int8 vectors in cell order too (random data, `rerank` 500, ms, rough):
+**Result 3: is that PQ, or the layout?** IVF keeps its vectors in the order in which they were added. The third column is a function written only for
+this comparison, with the int8 vectors in cell order too (random data, `rerank` 500, ms):
 
 | vectors scanned | IVF, int8 | IVF, int8, if it were in cell order | IVF-PQ |
 |---:|---:|---:|---:|
-| 1,577 | 0.368 | 0.199 | 0.334 |
-| 3,138 | 0.467 | 0.254 | 0.356 |
-| 6,272 | 0.706 | 0.365 | 0.424 |
-| 12,544 | 1.193 | 0.567 | 0.584 |
-| 25,078 | 2.086 | 0.978 | 0.846 |
-| 50,142 | 3.672 | 2.023 | 1.362 |
-| 100,000 | 6.388 | 4.430 | 2.392 |
+| 1,577 | 0.193 | 0.110 | 0.185 |
+| 3,138 | 0.306 | 0.143 | 0.205 |
+| 6,272 | 0.437 | 0.208 | 0.245 |
+| 12,544 | 0.743 | 0.318 | 0.322 |
+| 25,078 | 1.360 | 0.594 | 0.484 |
+| 50,142 | 2.350 | 1.180 | 0.772 |
+| 100,000 | 4.161 | 2.887 | 1.364 |
 
-- *Per scanned vector the codes win from about 13,000 on, by up to 1.9 times.* Below that, the tables and the re-ranking cost more.
-- *At equal recall that is used up,* because IVF-PQ has to scan more cells. With the same layout, IVF with int8 would need about 0.76 ms
-  for 0.50 and 1.37 ms for 0.70 on random data (read off between the rows above): the same as IVF-PQ. On clustered data
-  it would be faster than IVF-PQ. So the factor of 2 in the table before comes from the layout, not from the codes.
+- *Per scanned vector the codes win from about 12,500 on, by up to 2.1 times.* Below that, the tables and the re-ranking cost more.
+- *At equal recall that is used up,* because IVF-PQ has to scan more cells. With the same layout, IVF with int8 would need about 0.41 ms
+  for 0.50 and 0.77 ms for 0.70 on random data (read off between the rows above): the same as IVF-PQ. On clustered data
+  it would be faster than IVF-PQ. So the factor of 2 in Result 2 comes from the layout, not from the codes.
 
-*Re-ranking from the disk* (clustered, nprobe 4, `rerank` 500; MB of the whole index; 20 loads; "first" is the first query after a load;
-the times are rough):
+**Result 4: bytes per vector in RAM, whole index,** and what it finds with its default settings (clustered; nprobe 4 for IVF and IVF-PQ):
+
+| index | vectors, codes, codebooks | cells, lists, graph, tables | ids, lengths, id -> row dict | whole index | recall@10 | build s |
+|---|---:|---:|---:|---:|---:|---:|
+| Flat, float32 | 512.0 | 0.0 | 128.4 | 640.4 | 1.000 | 0.0 |
+| Flat, int8 | 128.0 | 0.0 | 128.4 | 256.4 | 0.970 | 0.1 |
+| PQ | 17.3 | 0.0 | 128.4 | 145.7 | 0.070 | 2.7 |
+| IVF, float32 | 512.0 | 17.3 | 128.4 | 657.8 | 1.000 | 2.3 |
+| IVF, int8 | 128.0 | 17.3 | 128.4 | 273.8 | 0.970 | 2.3 |
+| IVF-PQ, none | 21.3 | 17.3 | 128.4 | 167.1 | 0.310 | 5.5 |
+| IVF-PQ, int8 | 149.3 | 17.3 | 128.4 | 295.1 | 0.969 | 5.5 |
+| IVF-PQ, float32 | 533.3 | 17.3 | 128.4 | 679.1 | 0.999 | 5.5 |
+| HNSW, float32 | 512.0 | 152.5 | 128.4 | 793.0 | 0.957 | 14.9 |
+| HNSW, int8 | 128.0 | 152.5 | 128.4 | 409.0 | 0.938 | 12.1 |
+| LSH | 512.0 | 129.0 | 128.4 | 769.4 | 0.980 | 0.2 |
+
+**Result 5: re-ranking from the disk** (clustered, nprobe 4, `rerank` 500; MB of the whole index; "first" is the first query after a load, the
+median of 20 loads; "later" is after 1,000 queries):
 
 | vectors for re-ranking | in RAM, MB | on disk, MB | first query, files cold, ms | read by it, MB | first query, files warm, ms | later queries, ms |
 |---|---:|---:|---:|---:|---:|---:|
-| int8, in RAM | 29.5 | 0 | 0.7 | 0 | 0.7 | 0.31 to 0.34 |
-| int8, on the disk | 14.6 | 14.9 | 28 | 12.5 | 1.8 | 0.34 |
-| float32, in RAM | 67.9 | 0 | 0.7 | 0 | 0.7 | 0.35 |
-| float32, on the disk | 14.6 | 53.3 | 87 | 35.5 | 3.1 | 0.35 |
+| int8, in RAM | 29.5 | 0 | 0.41 | 0 | 0.42 | 0.18 |
+| int8, on the disk | 14.6 | 14.9 | 15.3 | 12.5 | 0.89 | 0.18 |
+| float32, in RAM | 67.9 | 0 | 0.42 | 0 | 0.43 | 0.20 |
+| float32, on the disk | 14.6 | 53.3 | 74.9 | 35.5 | 1.47 | 0.20 |
 
 - *Cold:* the 500 candidates need 0.26 MB (float32), but 35.5 MB are read, because the system also reads what is around every page. With
-  int8, one query reads nearly the whole file. These times vary: an earlier run gave 20 ms (int8) and 106 ms (float32).
+  int8, one query reads nearly the whole file. These times vary from run to run: trials gave 20 and 28 ms (int8), 87 and 106 ms (float32).
 - *Warm:* the file is in the system's cache. That is RAM too, but the system can take it back at any time. The first query still
   has to connect up to 500 pages to the program; after that it is as fast as RAM.
 - *The 14.6 MB in RAM* are 146 bytes per vector for the whole index: 116.4 for the id -> row lookup, 16 for the codes, 8 for the cell
   lists, 4 for the lengths of the coded vectors and 1.3 for the codebooks. So 20 bytes per vector are the codes with their
   lengths, not the index. The ids by row, the cell of every row, the lengths of the store's vectors and the centroids (2.1 MB together) are
-  on the disk with the vectors. Without `mmap` the whole index takes 295 bytes per vector with int8 (IVF with int8: 274) and 167
-  with "none".
+  on the disk with the vectors.
 
-**The predictions, by these trials:** right: 1, 2, 3, 4 and 5. Wrong: 6 (not 1.5 to 2.5 times slower on clustered data but equal; the first
-version was 1.6 times slower). Partly: 7 (it passes IVF as it is at about 1,200 scanned vectors, but an IVF with the same layout only at
-about 13,000) and 8 (a cold query takes 87 ms with float32 and not 50, 28 with int8; warm files are as fast as RAM, but not for the first
-query; and the 20 bytes in RAM are only the codes with their lengths, while the whole index keeps 146). 6, 7 and the times in 8 are to be
-judged again with the full benchmark.
+**Against the predictions.**
 
-**Results.** Not measured yet: only the trials above, and a quick run of the script on 4K vectors. `python benchmarks/bench_ivf_pq.py`
-writes the results (roughly 5 min). It adds 1,000 queries, the times on mains power, and the memory per vector of every index.
+1. *Right.* But that counts only vectors and codes. The whole index takes 295, 679 and 167 bytes per vector (Result 4).
+2. *Right.* 0.310, 0.310, 0.691, 0.849 and 0.999.
+3. *Right.* At most 0.005 lower up to 100, then 0.969.
+4. *Right.* 0.310 twice.
+5. *First part just missed:* 0.556 and not at most 0.55, because the cells hold 0.618 of the true neighbours here. *Second part right:* 0.90 is out of reach.
+6. *Wrong.* IVF-PQ is not 1.5 to 2.5 times slower but equal (1.03x to 1.07x). IVF with int8 has to collect its vectors from all over the memory, which I
+   had not counted. With its vectors in cell order it would be faster than IVF-PQ here.
+7. *Wrong.* It passes our IVF earlier, at about 1,600 scanned vectors, and an IVF with the same layout later, at about 12,500. I had said 2,000 to 10,000.
+8. *Partly.* A cold query takes 75 ms with float32 and 15 ms with int8, not 50. With warm files later queries are as fast as in RAM, but the first one takes 2.1 (int8)
+   and 3.4 times (float32) as long. The 20 bytes in RAM are only the codes with their lengths; the whole index keeps 146.
+
+**What it shows.**
+
+- **With 100K vectors IVF-PQ has no advantage over IVF with int8 that a better layout would not give too.** It is as fast on clustered data and twice as
+  fast on random data, but the factor of 2 comes from the order of the codes, and the index is 8% larger.
+- **It pays if the vectors do not fit into RAM.** Only the 500 candidates are read from the disk, and the RAM halves (14.6 against 27.4 MB for IVF with
+  int8). The price is a slow first query. IVF can map its vectors too, but then has to read every vector that it scans; that was not measured.
+- **`rerank` = 500 is a good default for clustered data:** 0.844 to 0.969 for 0.045 ms more. On random data the codes are too coarse: 500 is not enough.
+- **The id -> row dict is now the largest part of every small index:** 116 of the 146 bytes. A smaller lookup would save more than any other code.
+
+**Limits.** One seed, two synthetic datasets, one size. The advantage of PQ should grow with the number of vectors scanned, and millions of vectors were not
+measured (planned with a real dataset). The layout comparison uses random data only.
