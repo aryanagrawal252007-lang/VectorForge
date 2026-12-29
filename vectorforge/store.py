@@ -11,7 +11,7 @@ from vectorforge.metrics import METRICS, normalize, squared_norms
 from vectorforge.persistence import check_array
 from vectorforge.quantize import LEVELS, PQSettings, ProductQuantizer, ScalarQuantizer
 
-STORAGES = ("float32", "int8", "pq")  # how a store keeps its vectors
+STORAGES = ("float32", "int8", "pq", "none")  # how a store keeps its vectors
 _DECODE_ROWS = 8192  # codes decoded at a time, so that the temporary floats stay small
 TOMBSTONE = -1  # the id of a deleted row; users cannot take it, because -1 means "no result"
 
@@ -57,6 +57,26 @@ def _check_ids(ids: ArrayLike) -> np.ndarray:
     return ids
 
 
+def check_codebooks(
+    arrays: Mapping[str, np.ndarray], name: str, codes: np.ndarray, m: int, dim: int
+) -> ProductQuantizer:
+    """The quantizer whose centroids were saved as `name`, after checking that it fits the codes."""
+    quantizer = ProductQuantizer(arrays[name])  # checks that there are 1 to 256 centroids
+    check_array(arrays, name, np.float32, (m, quantizer.k, dim // m))
+    # A code without a centroid would make a search read outside its tables. With 256 centroids
+    # every byte has one, so the codes need not be read.
+    if quantizer.k < LEVELS and len(codes) and codes.max() >= quantizer.k:
+        file = name.replace("codebooks", "codes")
+        raise ValueError(f"{file}.npy holds the number of a centroid that does not exist")
+    return quantizer
+
+
+def check_searchable(storage: str) -> None:
+    """For the indexes that search what the store keeps: they cannot work with nothing."""
+    if storage == "none":
+        raise ValueError("storage 'none' keeps no vectors; only IVFPQIndex can search without them")
+
+
 def _read_only(view: np.ndarray) -> np.ndarray:
     """Mark a view as read-only, so callers cannot change stored data by accident."""
     view.flags.writeable = False
@@ -94,7 +114,10 @@ class VectorStore:
 
     storage="pq" keeps one byte per piece of a vector, so m bytes instead of 4 x D
     (ProductQuantizer; `pq` has its settings). Everything said about int8 holds for it too. It is
-    internal: PQIndex uses it, and FlatIndex and HNSWIndex refuse it (DESIGN.md, step 26).
+    internal: PQIndex uses it, and all other indexes refuse it (DESIGN.md, step 26).
+
+    storage="none" keeps the ids and lengths but not the vectors: the matrix has no columns. It is for
+    IVFPQIndex, which has its own codes, when nothing is to be re-ranked (step 27).
 
     For cosine, int8 leaves lengths between about 0.996 and 1.004 (PQ: 0.7 and 1), which would
     count as similarity. So a code stands for the decoded vector scaled back to length 1, and searches divide
@@ -138,7 +161,7 @@ class VectorStore:
         self._quantizer: ScalarQuantizer | ProductQuantizer | None = None  # once trained
         self._size = 0  # rows in use, dead ones too; rows [size:capacity] are spare room
         # np.empty does not fill the memory: only rows [:size] are ever read.
-        kind = np.float32 if storage == "float32" else np.uint8
+        kind = np.float32 if storage in ("float32", "none") else np.uint8
         self._data = np.empty((initial_capacity, self._width), dtype=kind)
         self._sq_norms = np.empty(initial_capacity, dtype=np.float32)
         self._row_to_id = np.empty(initial_capacity, dtype=np.int64)
@@ -158,7 +181,7 @@ class VectorStore:
 
     @property
     def storage(self) -> str:
-        """How the vectors are kept: "float32", "int8" or "pq"."""
+        """How the vectors are kept: "float32", "int8", "pq" or "none"."""
         return self._storage
 
     @property
@@ -173,7 +196,9 @@ class VectorStore:
 
     @property
     def _width(self) -> int:
-        """Columns of the matrix: one per number of a vector, or for PQ one per piece."""
+        """Columns of the matrix: one per number of a vector, for PQ one per piece, or none."""
+        if self._storage == "none":
+            return 0
         return self._dim if self._pq is None else self._pq.m
 
     def empty(self) -> Self:
@@ -203,6 +228,8 @@ class VectorStore:
 
     def take(self, rows: ArrayLike) -> np.ndarray:
         """The vectors in these rows as a new float32 array, decoded if they are codes."""
+        if self._storage == "none":
+            raise RuntimeError("the vectors were not kept (storage 'none')")
         data = self._data[rows]
         if self._quantizer is None:
             return data
@@ -298,7 +325,9 @@ class VectorStore:
         if self._metric == "cosine":
             vectors = normalize(vectors)  # a new array: the caller's data is not changed
         sq_norms = None
-        if self._storage != "float32" and len(vectors):
+        if self._storage == "none":
+            vectors, sq_norms = vectors[:, :0], squared_norms(vectors)
+        elif self._storage != "float32" and len(vectors):
             if train and self._size == 0:
                 if self._pq is None:
                     self._quantizer = ScalarQuantizer.train(vectors)
@@ -412,6 +441,8 @@ class VectorStore:
         if there was no vector yet.
         """
         others = {"sq_norms": self.sq_norms, "ids": self.row_to_id}
+        if self._storage == "none":
+            return others
         if self._storage == "float32":
             return {"vectors": self.data, **others}
         if isinstance(self._quantizer, ProductQuantizer):
@@ -439,16 +470,14 @@ class VectorStore:
         n = header.get("rows", header["count"])
         if storage == "float32":
             store._data = check_array(arrays, "vectors", np.float32, (n, store.dim))
+        elif storage == "none":
+            store._data = np.empty((n, 0), dtype=np.float32)
         else:
             store._data = check_array(arrays, "codes", np.uint8, (n, store._width))
             if pq is not None and (n or "codebooks" in arrays):
-                store._quantizer = ProductQuantizer(arrays["codebooks"])  # checks its shape
-                k = store._quantizer.k
-                check_array(arrays, "codebooks", np.float32, (pq.m, k, store.dim // pq.m))
-                # A code without a centroid would make a search read outside its tables. With 256
-                # centroids every byte has one, so the codes need not be read.
-                if k < LEVELS and n and store._data.max() >= k:
-                    raise ValueError("codes.npy holds the number of a centroid that does not exist")
+                store._quantizer = check_codebooks(
+                    arrays, "codebooks", store._data, pq.m, store.dim
+                )
             elif pq is None and (n or "code_low" in arrays):  # otherwise nothing was ever stored
                 store._quantizer = ScalarQuantizer(
                     check_array(arrays, "code_low", np.float32, (store.dim,)),

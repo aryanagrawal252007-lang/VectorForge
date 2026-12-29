@@ -1217,13 +1217,15 @@ The distance to a code is then m lookups, added up. The query itself is not roun
 **`storage="pq"` and `PQIndex` are not two ways to do the same.** The storage is only how the store keeps its matrix: m bytes per row,
 and the codebooks to read them. It cannot search. PQIndex is the index that users create: it checks the settings (m, train_size),
 trains in `build`, and scores codes with tables. The storage is internal. FlatIndex and HNSWIndex refuse it with a message that
-names PQIndex, because it needs settings that they do not have. PQIndex uses it now, and IVF-PQ will (step 27).
+names PQIndex, because it needs settings that they do not have. Only PQIndex uses it. IVF-PQ does not (step 27): its codes stand for
+residuals, which mean nothing without their cell, and the store knows no cells.
 
 | storage | who offers it | bytes per vector at D = 128 |
 |---|---|---:|
 | `"float32"` | every index | 512 |
-| `"int8"` | FlatIndex, HNSWIndex | 128 |
-| `"pq"` | internal: PQIndex, later IVF-PQ | m, 16 by default |
+| `"int8"` | FlatIndex, HNSWIndex, IVFIndex, and IVFPQIndex to re-rank with | 128 |
+| `"pq"` | internal: PQIndex | m, 16 by default |
+| `"none"` | IVFPQIndex, without re-ranking | 0 |
 
 **Memory, 100K vectors, m = 16:** codes 1.60 MB + codebooks 0.13 MB + ids, lengths and the id -> row dict 12.84 MB = 14.57 MB,
 against 64.04 MB for float32. No original vectors are kept. The ids are now 88% of the index.
@@ -1240,3 +1242,87 @@ With better vectors in RAM, PQ saves no memory: int8 alone takes 128 bytes per v
 144 bytes and 0.869. What PQ can then save is time, by reading 16 bytes per vector instead of 128 in the first step. It saves
 memory only when the better vectors are on disk, or left out. So step 27 has to compare IVF-PQ with re-ranking against IVF
 over int8 vectors, not only against float32.
+
+## IVFPQIndex: IVF-PQ with re-ranking (step 27)
+
+A search has three stages: the nprobe nearest cells, as in IVF; a rough distance to every vector in them, by codes of m = 16 bytes; and
+exact or int8 distances for the best `rerank` = 500 of them.
+
+**All times in this section are rough:** they are from short trials, on battery and with a browser open, until the full benchmark (E16)
+has run. Recalls and memory are reliable.
+
+- **The default needs more memory than IVF with int8: 148 bytes per vector against 128,** counting only vectors and codes. The codes (16)
+  and their lengths (4) come on top of the int8 vectors (128) that the re-ranking needs. The whole index: 295 bytes per vector
+  against 274. PQ is known for saving memory, but here it does so only without vectors in RAM (100K vectors, 256 cells):
+
+| | codes with their lengths, bytes per vector | vectors in RAM | **whole index in RAM** | on disk | best recall@10 on clustered data |
+|---|---:|---:|---:|---:|---:|
+| IVF, float32 | | 512 | 658 | 0 | 1.000 |
+| IVF, int8 | | 128 | **274** | 0 | 0.967 |
+| IVF-PQ, `"int8"` (default) | 20 | 128 | **295** | 0 | 0.965 |
+| IVF-PQ, `"float32"` | 20 | 512 | 679 | 0 | 0.998 |
+| IVF-PQ, `"int8"` on the disk | 20 | 0 | **146** | 149 | 0.965 |
+| IVF-PQ, `"float32"` on the disk | 20 | 0 | **146** | 533 | 0.998 |
+| IVF-PQ, `"none"` | 20 | 0 | **167** | 0 | 0.313 |
+
+- **So 20 bytes per vector are the codes, not the index.** With the vectors on the disk the whole index keeps 14.6 MB in RAM for 100K
+  vectors, 146 bytes per vector. That is 1.9 times less than IVF with int8, not 6 times. Where they go:
+
+| part | MB | bytes per vector | where, with `mmap=True` |
+|---|---:|---:|---|
+| id -> row lookup (a Python dict) | 11.64 | 116.4 | RAM |
+| codes | 1.60 | 16.0 | RAM |
+| cell lists (the rows, sorted by cell) | 0.80 | 8.0 | RAM |
+| lengths of the coded vectors | 0.40 | 4.0 | RAM |
+| codebooks | 0.13 | 1.3 | RAM |
+| **in RAM** | **14.58** | **145.8** | |
+| int8 vectors | 12.80 | 128.0 | disk |
+| ids by row | 0.80 | 8.0 | disk |
+| cell of every row | 0.80 | 8.0 | disk |
+| lengths of the int8 vectors | 0.40 | 4.0 | disk |
+| centroids and their lengths | 0.13 | 1.3 | disk |
+| **on the disk** | **14.93** | **149.3** | |
+
+  Without `mmap` all of it is in RAM: 29.5 MB. Python's own count of what a mapped load allocates is 14.59 MB. Every search reads the
+  centroids, so they are in the system's cache after the first one. The lookup is 80% of the RAM, and all indexes have it. It
+  finds a vector by its id, for adding, deleting and reading one; searches and filters do not use it.
+- **Any index can keep its vectors on the disk** (step 20). IVF with int8 would then need 12.4 MB of RAM (counted), less than IVF-PQ. But it has
+  to read every vector that it scans, and IVF-PQ only the 500 that it re-ranks. The times were not compared.
+- **At equal recall it is not faster than IVF with int8 could be** (E16, 100K, rough times). On clustered data, recall 0.95: 0.31 ms for both.
+  On random data, recall 0.50 and 0.70: half the time of our IVF. But that half comes from the layout, not from the codes: if IVF kept
+  its int8 vectors in the order of the cells too, it would be as fast. One scanned vector is up to 1.9 times cheaper with
+  codes, but IVF-PQ has to scan more cells for the same recall.
+- **So when to use it?** If the vectors do not fit into RAM: with the vectors on the disk, or without them (then with a low recall). With 100K vectors that
+  fit easily, IVF with int8 is simpler, smaller and as good. We expect more from PQ with millions of vectors, where a search scans more
+  of them; that is not measured.
+- **Codes of residuals** (vector minus centroid of its cell), not of whole vectors. On clustered data the mean squared rounding error is
+  10.5 instead of 27.3, and with `rerank` = 100 the recall is 0.83 instead of 0.39. On random data it is hardly better (0.38, 0.36),
+  because no centroid is near.
+- **One table per query, not one per cell.** With x' = c + r' for the rounded vector, ||q - x'||^2 = ||q||^2 - 2 q.c - 2 q.r' + ||x'||^2. Only
+  q.r' needs the table, and it does not depend on the cell. ||x'||^2 is stored, 4 bytes per vector. Cosine and dot use the same parts.
+- **The codes are kept in the order of the cells.** So a cell is one piece of memory, and nothing has to be sorted or collected. That made a
+  search 1.8 to 2.7 times faster (rough). The price: every add and every delete puts all codes in order again, O(N m), so add in batches.
+- **`rerank` must be larger than k to change the recall.** With `rerank` = k the same vectors are only put in another order. A smaller number
+  counts as k, so that all distances of a result are of the same kind. `rerank` = 0 returns the distances by the codes.
+- **`storage="none"` with `rerank` > 0 is an error,** in the constructor, when setting `index.rerank`, and in a search. The message says
+  what to do. Quietly not re-ranking would give a recall of 0.31 to somebody who asked for 0.97. If `rerank` is not given, it is 0.
+- **Vectors on the disk:** `load(path, mmap=True)`. The codes are read into memory, and the lists and the id lookup are made there; the
+  other arrays stay on the disk. 100K vectors, whole index, rough times:
+
+| vectors for re-ranking | RAM, MB | disk, MB | first query, files cold (rough) | first query, files warm (rough) | later queries (rough) |
+|---|---:|---:|---:|---:|---:|
+| int8 in RAM | 29.5 | 0 | 0.7 ms | 0.7 ms | 0.33 ms |
+| int8 on the disk | 14.6 | 14.9 | 28 ms | 1.8 ms | 0.34 ms |
+| float32 in RAM | 67.9 | 0 | 0.7 ms | 0.7 ms | 0.35 ms |
+| float32 on the disk | 14.6 | 53.3 | 87 ms | 3.1 ms | 0.35 ms |
+
+  "Warm" means that the files are in the system's cache, which is RAM as well, but RAM that the system can take back. `nbytes` counts
+  mapped arrays in full, as for every index. The first `add` copies the vectors into RAM (step 20).
+- **A filter that few vectors pass** is answered by brute force over the store, as in IVF. Without re-ranking the codes of all vectors that
+  pass are scored, so that the distances are of the same kind as without the filter.
+- **IVFIndex can store int8 now** (`storage="int8"`), which this comparison needed. Its cells are found with the exact vectors.
+
+**Later improvement, not done now:** IVFIndex could keep its vectors in the order of the cells, as IVF-PQ keeps its codes. In a trial that made
+int8 searches 1.4 to 2.1 times faster (rough, E16). It would change how rows, deletes and saved files work, so it is a step of its own.
+
+Not done either: OPQ (rotating the vectors before cutting them), and more than one table lookup at a time with SIMD instructions.

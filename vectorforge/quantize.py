@@ -97,6 +97,14 @@ class PQSettings(NamedTuple):
     seed: int = 0
 
 
+def training_rows(n: int, settings: PQSettings) -> np.ndarray:
+    """Which of n vectors to learn from: train_size of them at random, or all if there are fewer."""
+    if n <= settings.train_size:
+        return np.arange(n)
+    rng = np.random.default_rng(settings.seed)
+    return np.sort(rng.choice(n, size=settings.train_size, replace=False))
+
+
 class ProductQuantizer:
     """Every vector cut into m pieces, and every piece replaced by the nearest of 256 centroids.
 
@@ -144,14 +152,12 @@ class ProductQuantizer:
         are shorter, because a centroid is a mean and lies further inside than its vectors, but
         single ones can be longer (E15: 0.71 to 1.01 at 128 dimensions and m = 16).
         """
-        m, train_size, seed = settings
         if len(X) == 0:
             raise ValueError("need at least one vector to find the centroids")
-        if len(X) > train_size:
-            rng = np.random.default_rng(seed)
-            X = X[np.sort(rng.choice(len(X), size=train_size, replace=False))]
-        k = min(LEVELS, len(X))
-        return cls(np.stack([kmeans(piece, k, seed=seed).centroids for piece in _pieces(X, m)]))
+        if len(X) > settings.train_size:
+            X = X[training_rows(len(X), settings)]
+        k, pieces = min(LEVELS, len(X)), _pieces(X, settings.m)
+        return cls(np.stack([kmeans(piece, k, seed=settings.seed).centroids for piece in pieces]))
 
     @property
     def m(self) -> int:

@@ -16,6 +16,7 @@ from vectorforge.indexes.base import MISSING_ID, Index
 from vectorforge.indexes.flat import FlatIndex
 from vectorforge.indexes.hnsw import HNSWIndex
 from vectorforge.indexes.ivf import IVFIndex
+from vectorforge.indexes.ivf_pq import IVFPQIndex
 from vectorforge.indexes.lsh import LSHIndex
 from vectorforge.indexes.pq import PQIndex
 from vectorforge.metadata import MetadataStore, compile_filter
@@ -27,14 +28,14 @@ from vectorforge.persistence import (
 )
 from vectorforge.store import RowFilter
 
-# Index types by name, the same names as in a saved index's header. A later index (PQ) adds one
-# line here.
+# Index types by name, the same names as in a saved index's header. A later index adds one line.
 INDEXES: dict[str, type[Index]] = {
     "flat": FlatIndex,
     "ivf": IVFIndex,
     "hnsw": HNSWIndex,
     "lsh": LSHIndex,
     "pq": PQIndex,
+    "ivfpq": IVFPQIndex,
 }
 _KEPT_FILTERS = 8  # each holds N bytes + 8 per vector that passes (IVF: 16)
 

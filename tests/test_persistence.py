@@ -18,6 +18,7 @@ from vectorforge.engine import INDEXES, VectorForge
 from vectorforge.indexes.flat import FlatIndex
 from vectorforge.indexes.hnsw import HNSWIndex
 from vectorforge.indexes.ivf import IVFIndex
+from vectorforge.indexes.ivf_pq import IVFPQIndex
 from vectorforge.indexes.lsh import LSHIndex
 from vectorforge.indexes.pq import PQIndex
 from vectorforge.metrics import normalize
@@ -39,6 +40,9 @@ KINDS = {
     "flat, int8": (lambda metric: FlatIndex(DIM, metric, storage="int8"), FlatIndex.load),
     "ivf": (lambda metric: IVFIndex(DIM, metric, nlist=9, nprobe=3, seed=5), IVFIndex.load),
     "pq": (lambda metric: PQIndex(DIM, metric, m=3, train_size=300, seed=5), PQIndex.load),
+    "ivf, int8": (lambda metric: IVFIndex(DIM, metric, nlist=9, nprobe=3, storage="int8"), IVFIndex.load),
+    "ivfpq": (lambda metric: IVFPQIndex(DIM, metric, 9, 3, m=3, rerank=20, seed=5), IVFPQIndex.load),
+    "ivfpq, none": (lambda metric: IVFPQIndex(DIM, metric, 9, 3, m=3, storage="none"), IVFPQIndex.load),
     "lsh": (lambda metric: LSHIndex(DIM, metric, 4, 6, n_probes=2, seed=5), LSHIndex.load),
 }
 for _c in COMPILED:
@@ -183,7 +187,7 @@ def test_an_empty_index_can_be_saved_and_used_after_loading(tmp_path, kind, mmap
     loaded = KINDS[kind][1](tmp_path / "idx", mmap=mmap)
     assert len(loaded) == 0
     assert (loaded.search_batch(QUERIES, 3)[0] == -1).all()
-    if kind == "ivf":
+    if kind.startswith("ivf"):
         assert not loaded.is_trained and loaded.nlist == 9
         loaded.build(IDS, X)
     elif kind == "pq" or kind.endswith("int8"):  # it does not know yet what its codes mean
@@ -213,7 +217,7 @@ def test_the_header_is_readable_and_takes_numpy_integers(tmp_path):
 
 def test_the_facade_saves_and_loads_every_index_type(tmp_path):
     for name, cls in INDEXES.items():
-        engine = VectorForge(cls(DIM, "cosine", **({"m": 4} if name == "pq" else {})))
+        engine = VectorForge(cls(DIM, "cosine", **({"m": 4} if name in ("pq", "ivfpq") else {})))
         engine.index.build(IDS, X)
         engine.save(str(tmp_path / "new" / name))  # makes the parent folder
         for mmap in (False, True):

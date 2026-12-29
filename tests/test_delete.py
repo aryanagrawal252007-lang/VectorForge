@@ -14,6 +14,7 @@ from vectorforge.indexes.flat import FlatIndex
 from vectorforge.indexes.hnsw import HNSWIndex
 from vectorforge.indexes.hnsw_graph import LayeredGraph
 from vectorforge.indexes.ivf import IVFIndex
+from vectorforge.indexes.ivf_pq import IVFPQIndex
 from vectorforge.indexes.lsh import LSHIndex
 from vectorforge.persistence import HEADER, IndexFileError
 from vectorforge.store import VectorStore
@@ -33,6 +34,9 @@ else:
 KINDS = {
     "flat": lambda metric="l2": FlatIndex(DIM, metric),
     "ivf": lambda metric="l2": IVFIndex(DIM, metric, nlist=CELLS, nprobe=CELLS),
+    "ivfpq": lambda metric="l2": IVFPQIndex(  # re-ranks all candidates, so exact too
+        DIM, metric, CELLS, CELLS, m=1, rerank=2_000, storage="float32"
+    ),
     "lsh": lambda metric="l2": LSHIndex(DIM, metric, n_tables=3, n_bits=1, n_probes=2),
 } | {
     f"hnsw, {'compiled' if c else 'python'}": lambda metric="l2", c=c: HNSWIndex(
@@ -260,7 +264,7 @@ def test_many_small_adds_and_deletes(tmp_path, kind):
     flat.build(list(truth), list(truth.values()))
     assert len(index) == len(truth) == N - 150
     wrong = (index.search_batch(QUERIES, 10)[0] != flat.search_batch(QUERIES, 10)[0]).sum()
-    assert wrong == 0 if kind in ("flat", "ivf") else wrong <= 2
+    assert wrong == 0 if kind in ("flat", "ivf", "ivfpq") else wrong <= 2
 
 
 # --- IVF's empty cells -------------------------------------------------------------------------

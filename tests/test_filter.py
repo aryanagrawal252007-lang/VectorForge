@@ -14,6 +14,7 @@ from vectorforge.indexes.flat import FlatIndex
 from vectorforge.indexes.hnsw import HNSWIndex, search_layer
 from vectorforge.indexes.hnsw_graph import LayeredGraph
 from vectorforge.indexes.ivf import IVFIndex
+from vectorforge.indexes.ivf_pq import IVFPQIndex
 from vectorforge.indexes.lsh import LSHIndex
 from vectorforge.persistence import HEADER, IndexFileError
 
@@ -32,6 +33,9 @@ else:
 KINDS = {
     "flat": lambda metric="l2", dim=DIM: FlatIndex(dim, metric),
     "ivf": lambda metric="l2", dim=DIM: IVFIndex(dim, metric, nlist=CELLS, nprobe=CELLS),
+    "ivfpq": lambda metric="l2", dim=DIM: IVFPQIndex(  # re-ranks all candidates, so exact too
+        dim, metric, CELLS, CELLS, m=1, rerank=2_000, storage="float32"
+    ),
     "lsh": lambda metric="l2", dim=DIM: LSHIndex(dim, metric, n_tables=3, n_bits=1, n_probes=2),
 } | {
     f"hnsw, {'compiled' if c else 'python'}": lambda metric="l2", dim=DIM, c=c: HNSWIndex(
@@ -134,8 +138,12 @@ def test_fewer_pass_than_asked_for_in_a_tiny_index(kind):
 def test_the_example_from_the_lesson(kind):
     """Blue at 3, 5 and 6, query at 0: the two nearest of all are red, so filtering afterwards
     would leave nothing."""
-    engine = VectorForge(KINDS[kind](dim=1) if kind != "ivf" else IVFIndex(1, nlist=2, nprobe=1))
-    if kind == "ivf":
+    small = {
+        "ivf": lambda dim: IVFIndex(dim, nlist=2, nprobe=1),
+        "ivfpq": lambda dim: IVFPQIndex(dim, nlist=2, nprobe=1, m=1, storage="float32"),
+    }
+    engine = VectorForge((KINDS | small)[kind](dim=1))
+    if kind in small:
         engine.index.build([90, 91], [[1], [6]])  # it needs vectors to train its cells
     colours = ["red", "red", "blue", "red", "blue", "blue"]
     engine.insert(range(1, 7), [[x] for x in range(1, 7)], [{"colour": c} for c in colours])
@@ -338,7 +346,7 @@ FITS = np.array([r["year"] >= 2010 and r["open"] and r["topic"] in ("t1", "t2", 
 
 def engine_of(kind):
     engine = VectorForge(KINDS[kind]())
-    if kind == "ivf":  # cells first; then the vectors go in with their metadata
+    if kind.startswith("ivf"):  # cells first; then the vectors go in with their metadata
         engine.index.build(IDS, X)
         engine.index.delete(IDS)
     engine.insert(IDS, X, RECORDS)

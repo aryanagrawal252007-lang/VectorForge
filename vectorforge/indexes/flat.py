@@ -10,7 +10,7 @@ from vectorforge.indexes.base import CHUNK_QUERIES, MISSING_ID, Index
 from vectorforge.metrics import dot_product, normalize, squared_euclidean, squared_norms
 from vectorforge.persistence import load_folder, rebuilding, save_folder
 from vectorforge.quantize import ProductQuantizer, ScalarQuantizer
-from vectorforge.store import RowFilter, VectorStore
+from vectorforge.store import RowFilter, VectorStore, check_searchable
 from vectorforge.threads import run_chunks
 from vectorforge.topk import topk
 
@@ -51,6 +51,7 @@ class FlatIndex(Index):
     _type = "flat"  # what a saved index's header calls it
 
     def __init__(self, dim: int, metric: str = "l2", *, storage: str = "float32") -> None:
+        check_searchable(storage)
         self._store = VectorStore(dim, metric, storage=storage)
 
     @property
@@ -224,18 +225,29 @@ def store_distances(
                 return dots  # the tables hold squared distances already
         else:
             dots = _code_dots(queries, vectors, quantizer)
-        if metric == "l2":  # as in squared_euclidean
-            dots *= -2
-            dots += squared_norms(queries)[:, None]
-            dots += sq_norms
-            return np.maximum(dots, 0, out=dots)
-        if metric == "cosine":
-            dots /= np.sqrt(sq_norms)  # decoded vectors are not exactly unit length
-    elif metric == "l2":
+        return distances_from_dots(dots, queries, sq_norms, metric)
+    if metric == "l2":
         return squared_euclidean(queries, vectors, x_sq_norms=sq_norms)
-    else:
-        dots = dot_product(queries, vectors)
+    return distances_from_dots(dot_product(queries, vectors), queries, None, metric)
+
+
+def distances_from_dots(
+    dots: np.ndarray, queries: np.ndarray, sq_norms: np.ndarray | None, metric: str
+) -> np.ndarray:
+    """(Q, N) distances from the (Q, N) dot products of queries and vectors, which are overwritten.
+
+    sq_norms: ||x||^2 of the vectors. Vectors that stand for others by rounding are not exactly
+    unit length for "cosine", so it divides by their length; None says that they are. The queries
+    are normalised for "cosine" already.
+    """
+    if metric == "l2":  # as in squared_euclidean: ||q||^2 - 2 q.x + ||x||^2
+        dots *= -2
+        dots += squared_norms(queries)[:, None]
+        dots += sq_norms
+        return np.maximum(dots, 0, out=dots)
     if metric == "cosine":
+        if sq_norms is not None:
+            dots /= np.sqrt(sq_norms)
         np.clip(dots, -1, 1, out=dots)
         return np.subtract(1, dots, out=dots)
     return np.negative(dots, out=dots)  # "dot"

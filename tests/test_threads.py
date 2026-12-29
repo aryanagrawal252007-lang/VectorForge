@@ -15,6 +15,7 @@ from vectorforge.indexes import kmeans as kmeans_module
 from vectorforge.indexes.flat import FlatIndex
 from vectorforge.indexes.hnsw import HNSWIndex
 from vectorforge.indexes.ivf import IVFIndex
+from vectorforge.indexes.ivf_pq import IVFPQIndex
 from vectorforge.indexes.kmeans import assign, kmeans, update_centroids
 from vectorforge.indexes.lsh import LSHIndex
 from vectorforge.indexes.pq import PQIndex
@@ -27,6 +28,8 @@ KINDS = {
     "flat, int8": lambda metric: FlatIndex(DIM, metric, storage="int8"),
     "ivf": lambda metric: IVFIndex(DIM, metric, nlist=40, nprobe=4),
     "pq": lambda metric: PQIndex(DIM, metric, m=8, train_size=600),
+    "ivfpq": lambda metric: IVFPQIndex(DIM, metric, nlist=40, nprobe=4, m=8, rerank=50),
+    "ivfpq, none": lambda metric: IVFPQIndex(DIM, metric, 40, 4, m=8, storage="none"),
     "lsh": lambda metric: LSHIndex(DIM, metric, n_tables=6, n_bits=9, n_probes=3),
     "hnsw": lambda metric: HNSWIndex(DIM, metric, m=8, ef_construction=40, ef_search=30),
     "hnsw in Python": lambda metric: HNSWIndex(

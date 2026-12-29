@@ -30,7 +30,7 @@ from vectorforge.indexes.hnsw_graph import (
 )
 from vectorforge.metrics import normalize
 from vectorforge.persistence import load_folder, rebuilding, save_folder
-from vectorforge.store import RowFilter, VectorStore
+from vectorforge.store import RowFilter, VectorStore, check_searchable
 from vectorforge.threads import run_chunks
 
 SELECTIONS = ("heuristic", "simple")
@@ -300,6 +300,7 @@ class HNSWIndex(Index):
         _check_int("ef_search", ef_search, 1)
         if selection not in SELECTIONS:
             raise ValueError(f"selection must be one of {SELECTIONS}, got {selection!r}")
+        check_searchable(storage)
         self._store = VectorStore(dim, metric, storage=storage)  # also validates all three
         self._m = int(m)
         self._m_l = level_multiplier(m)

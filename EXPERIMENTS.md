@@ -1624,3 +1624,120 @@ Re-ranking the best 500 of m = 16 with better vectors, for step 27 (clustered, 3
 
 **Results.** Not measured yet: only the trials above, and a quick run of the script on 4K vectors. `python
 benchmarks/bench_pq.py` writes the results (roughly 3 min).
+
+## E16. IVF-PQ with re-ranking, against IVF with int8 (step 27)
+
+**Question.** IVF-PQ scores the vectors of the probed cells by 16-byte codes of their residuals, then computes the distances of the
+best `rerank` again with better vectors: int8 or float32 in RAM, memory-mapped from the disk, or none. How do recall and time
+depend on `rerank` and nprobe? Is it better than IVF that reads int8 vectors directly, at equal recall? What does it need in RAM
+and on disk?
+
+**Predictions** (written before any code of the step; 100K x 128, l2, k = 10, 256 cells, m = 16, 1 thread):
+
+1. Memory for what stands for a vector: 148 bytes with int8 (16 of codes, 4 for a length, 128), 532 with float32, 20 with none. IVF
+   needs 128 with int8 and 512 with float32. So with int8 in RAM, IVF-PQ needs *more* memory than IVF with int8.
+2. Clustered data, nprobe 4, re-ranked with float32: recall@10 of 0.30, 0.30, 0.67, 0.83 and 1.00 for `rerank` = 0, 10, 50, 100 and 500.
+3. The same with int8: equal up to 100 (within 0.01), then it ends at 0.96 to 0.97, because that is all that int8 can do (E14).
+4. `rerank` = 10 has the recall of 0: it sorts the same 10 vectors again.
+5. Random data, nprobe 64: at most 0.55 with `rerank` = 500, because the cells hold only 0.61 of the true neighbours. A recall of 0.90
+   is out of reach for m = 16 and `rerank` <= 500, whatever nprobe is.
+6. Clustered data, at equal recall (0.90 and 0.95): IVF-PQ is 1.5 to 2.5 times *slower* than IVF with int8. Four cells hold about 2,000
+   vectors, which int8 scores in a few hundredths of a ms, while IVF-PQ first has to make its table and in the end re-rank 500.
+7. It gets better with more vectors to scan. IVF-PQ passes IVF with int8 somewhere between 2,000 and 10,000 scanned vectors.
+8. Re-ranking from the disk, `rerank` = 500: about 50 ms for a query that finds nothing in memory, and the same as RAM (within 20%) once
+   the file is in the system's cache. It takes 512 bytes per vector on disk (float32) and leaves 20 in RAM.
+
+1 is counting. 2, 3 (at 100), 5 and 8 were informed by trials with 300 queries. 6 and 7 are estimates from the times in E14 and E15.
+
+**Trials** (100K, 300 queries on clustered and 150 on random data, on battery and with a browser open: recalls and memory are reliable,
+all times below are rough until the full benchmark has run, and about 1.5 times those on mains power).
+
+*First: the layout.* In the first version the codes were in the order of the rows, like the vectors in IVF. Scanning 100,000 of them took
+6.3 ms, although looking them up took only 0.9: 1.9 ms went into sorting the row numbers and 2.2 into collecting codes and lengths from
+all over the memory. Now the codes are kept in the order of the cells, and before re-ranking the candidates are chosen but not sorted:
+
+| ms, rough | before | codes in cell order |
+|---|---:|---:|
+| clustered, nprobe 4 (1,607 scanned), `rerank` 500 | 0.57 ms | 0.32 ms |
+| random, nprobe 256 (100,000 scanned), `rerank` 500 | 6.3 ms | 2.3 ms |
+
+All numbers below are from the version with the codes in cell order.
+
+*Recall@10 by `rerank`,* the candidates scored again with int8 or with float32:
+
+| data | nprobe | vectors for re-ranking | 0 | 10 | 50 | 100 | 500 | IVF without PQ |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| clustered | 4 | int8 | 0.313 | 0.313 | 0.695 | 0.836 | 0.965 | 0.967 |
+| clustered | 4 | float32 | 0.313 | 0.313 | 0.696 | 0.842 | 0.998 | 1.000 |
+| random | 64 | int8 | 0.137 | | | 0.373 | 0.535 | 0.592 |
+| random | 64 | float32 | 0.137 | | | 0.373 | 0.535 | 0.592 |
+
+*Equal recall:* the smallest nprobe that reaches the target; for IVF-PQ with the `rerank` that is then fastest.
+
+| data | recall at least | index | nprobe | `rerank` | recall | vectors scanned | ms (rough) | against IVF, int8 (rough) |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| clustered | 0.80 | IVF, float32 | 2 | | 0.856 | 849 | 0.334 | 1.27x |
+| | | IVF, int8 | 2 | | 0.837 | 849 | 0.262 | 1.00x |
+| | | IVF-PQ, int8 | 3 | 100 | 0.826 | 1,213 | 0.238 | 0.91x |
+| | | IVF-PQ, float32 | 3 | 100 | 0.832 | 1,213 | 0.232 | 0.89x |
+| clustered | 0.95 | IVF, float32 | 3 | | 0.982 | 1,213 | 0.406 | 1.32x |
+| | | IVF, int8 | 3 | | 0.952 | 1,213 | 0.307 | 1.00x |
+| | | IVF-PQ, int8 | 3 | 500 | 0.951 | 1,213 | 0.312 | 1.02x |
+| | | IVF-PQ, float32 | 3 | 500 | 0.981 | 1,213 | 0.334 | 1.09x |
+| random | 0.50 | IVF, float32 | 47 | | 0.505 | 18,403 | 3.50 | 2.12x |
+| | | IVF, int8 | 47 | | 0.505 | 18,403 | 1.65 | 1.00x |
+| | | IVF-PQ, int8 | 56 | 500 | 0.501 | 21,935 | 0.78 | 0.47x |
+| | | IVF-PQ, float32 | 56 | 500 | 0.501 | 21,935 | 0.79 | 0.48x |
+| random | 0.70 | IVF, float32 | 88 | | 0.703 | 34,457 | 6.15 | 2.30x |
+| | | IVF, int8 | 88 | | 0.703 | 34,457 | 2.67 | 1.00x |
+| | | IVF-PQ, int8 | 125 | 500 | 0.700 | 48,945 | 1.34 | 0.50x |
+| | | IVF-PQ, float32 | 125 | 500 | 0.700 | 48,945 | 1.33 | 0.50x |
+
+0.90 on clustered data gives the same settings as 0.95. On random data IVF-PQ does not reach 0.90: with all cells and `rerank` 500 it has 0.79.
+
+*Is that PQ, or the layout?* IVF keeps its vectors in the order in which they were added. The third column is a function written only for
+this comparison, with the int8 vectors in cell order too (random data, `rerank` 500, ms, rough):
+
+| vectors scanned | IVF, int8 | IVF, int8, if it were in cell order | IVF-PQ |
+|---:|---:|---:|---:|
+| 1,577 | 0.368 | 0.199 | 0.334 |
+| 3,138 | 0.467 | 0.254 | 0.356 |
+| 6,272 | 0.706 | 0.365 | 0.424 |
+| 12,544 | 1.193 | 0.567 | 0.584 |
+| 25,078 | 2.086 | 0.978 | 0.846 |
+| 50,142 | 3.672 | 2.023 | 1.362 |
+| 100,000 | 6.388 | 4.430 | 2.392 |
+
+- *Per scanned vector the codes win from about 13,000 on, by up to 1.9 times.* Below that, the tables and the re-ranking cost more.
+- *At equal recall that is used up,* because IVF-PQ has to scan more cells. With the same layout, IVF with int8 would need about 0.76 ms
+  for 0.50 and 1.37 ms for 0.70 on random data (read off between the rows above): the same as IVF-PQ. On clustered data
+  it would be faster than IVF-PQ. So the factor of 2 in the table before comes from the layout, not from the codes.
+
+*Re-ranking from the disk* (clustered, nprobe 4, `rerank` 500; MB of the whole index; 20 loads; "first" is the first query after a load;
+the times are rough):
+
+| vectors for re-ranking | in RAM, MB | on disk, MB | first query, files cold, ms | read by it, MB | first query, files warm, ms | later queries, ms |
+|---|---:|---:|---:|---:|---:|---:|
+| int8, in RAM | 29.5 | 0 | 0.7 | 0 | 0.7 | 0.31 to 0.34 |
+| int8, on the disk | 14.6 | 14.9 | 28 | 12.5 | 1.8 | 0.34 |
+| float32, in RAM | 67.9 | 0 | 0.7 | 0 | 0.7 | 0.35 |
+| float32, on the disk | 14.6 | 53.3 | 87 | 35.5 | 3.1 | 0.35 |
+
+- *Cold:* the 500 candidates need 0.26 MB (float32), but 35.5 MB are read, because the system also reads what is around every page. With
+  int8, one query reads nearly the whole file. These times vary: an earlier run gave 20 ms (int8) and 106 ms (float32).
+- *Warm:* the file is in the system's cache. That is RAM too, but the system can take it back at any time. The first query still
+  has to connect up to 500 pages to the program; after that it is as fast as RAM.
+- *The 14.6 MB in RAM* are 146 bytes per vector for the whole index: 116.4 for the id -> row lookup, 16 for the codes, 8 for the cell
+  lists, 4 for the lengths of the coded vectors and 1.3 for the codebooks. So 20 bytes per vector are the codes with their
+  lengths, not the index. The ids by row, the cell of every row, the lengths of the store's vectors and the centroids (2.1 MB together) are
+  on the disk with the vectors. Without `mmap` the whole index takes 295 bytes per vector with int8 (IVF with int8: 274) and 167
+  with "none".
+
+**The predictions, by these trials:** right: 1, 2, 3, 4 and 5. Wrong: 6 (not 1.5 to 2.5 times slower on clustered data but equal; the first
+version was 1.6 times slower). Partly: 7 (it passes IVF as it is at about 1,200 scanned vectors, but an IVF with the same layout only at
+about 13,000) and 8 (a cold query takes 87 ms with float32 and not 50, 28 with int8; warm files are as fast as RAM, but not for the first
+query; and the 20 bytes in RAM are only the codes with their lengths, while the whole index keeps 146). 6, 7 and the times in 8 are to be
+judged again with the full benchmark.
+
+**Results.** Not measured yet: only the trials above, and a quick run of the script on 4K vectors. `python benchmarks/bench_ivf_pq.py`
+writes the results (roughly 5 min). It adds 1,000 queries, the times on mains power, and the memory per vector of every index.
