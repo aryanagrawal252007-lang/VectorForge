@@ -27,12 +27,17 @@ api = [
     "fastapi>=0.170",  # what we tested; it can limit the size of a request (max_body_size)
     "uvicorn>=0.58",
 ]
+# The question-answering app in apps/rag.
+rag = [
+    "tokenizers>=0.23.1,<0.24",  # counts tokens as the models do; transformers 5 needs this range
+]
 dev = [
     "pytest>=8",
     "numba>=0.68",  # so that the tests cover the compiled HNSW too
     "fastapi>=0.170",
     "uvicorn>=0.58",
     "httpx>=0.29",  # FastAPI's TestClient needs it
+    "tokenizers>=0.23.1,<0.24",
     "ruff==0.17.8",
 ]
 # Only for the scripts in benchmarks/ (plots); the engine itself never imports it.

@@ -137,11 +137,18 @@ The app in `apps/rag` (in progress) answers questions from machine learning pape
 `data/arxiv.jsonl`, and shows how many there are per year and topic, and three of them to read:
 
 ```bash
+pip install -e ".[fast,api,rag]"
 python -m apps.rag.corpus --show 3
 ```
 
 It takes about 4 minutes, because arXiv allows one request every three seconds. If it is interrupted, the same command goes on where it stopped.
 `apps/rag/arxiv_ids.txt` lists the papers with their versions, so everybody gets the same ones.
+
+The next command cuts them into 7,555 chunks, pieces of text that the embedding model can read whole, and prints two papers with their chunks:
+
+```bash
+python -m apps.rag.chunking --show 2
+```
 
 ## Which index?
 

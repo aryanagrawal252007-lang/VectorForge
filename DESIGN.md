@@ -1514,3 +1514,41 @@ sometimes finds papers but sends none, which counts as a failure too.
 - *Datasets on Hugging Face.* The complete one is 2.7 GB, and its filter service did not answer some of our requests. A small one has no dates and no categories.
 - *Our own PDFs.* Getting clean text out of a PDF is a project of its own.
 - *A package for arXiv, or for reading feeds.* The answer is a small XML file, and Python reads it.
+
+## Chunking (step 31)
+
+A chunk is the piece of text that gets one vector. `apps/rag/chunking.py` cuts every abstract into chunks of whole sentences. A token is the unit that a language model reads: a common
+word is one, a rare word is cut into several ("quantization" is `quan ##ti ##zation`). Our abstracts have 1.39 tokens per word.
+
+**At most 256 tokens, all included.** The plan was 300. But MiniLM, our embedding model, reads 256 and drops the rest without a warning. With their title, 44% of our papers are longer. They
+would lose 50 tokens in the middle and up to 350, always at the end, where the results are. The 256 include the title and the two special tokens that the model puts around every text.
+MiniLM was trained on texts of up to 128 tokens, so smaller chunks could turn out better. Step 35 will compare them.
+
+**Whole sentences.** Half a sentence says little, and it looks bad as a source under an answer. A full stop does not always end one: a plain rule goes wrong in 370 of 5,200 abstracts, mostly after
+"e.g.", "i.e." and "et al.". So a short list of abbreviations is excepted, and a border needs a capital letter, a digit or a sign after it. Some borders are missed, for example before "k-means". That
+only makes a piece larger. A sentence that is longer than a whole chunk is cut at a space near its middle. Our longest one has 189 tokens, so this never happened here.
+
+**Overlap: the last sentences of a chunk, up to 50 tokens, also begin the next one.** A thought that crosses the border is then complete in one of them. The
+overlap has 30 tokens in the middle. At 615 of our 2,355 borders (26%) there is none, because the last sentence alone has more than 50 tokens or the next one would not fit any more. We keep that:
+allowing more would repeat more text, and the title is in both chunks anyway. Whether another overlap finds more is a question for step 35.
+
+**Chunks of similar size.** Filling them one after the other leaves a small rest at the end. Seven sentences of 35 tokens with room for 240 give 210 and 70, and half of the 70 are repeated. So we look
+for the smallest limit that needs no more chunks, by bisection. Here it is 140, and it gives 140 and 140. In our corpus plain filling leaves 276 papers with a chunk of under 60 tokens, and
+balancing leaves 2. The limit never goes below the longest sentence plus the overlap, or the chunks would become even at the cost of the overlap.
+Bisection needs that a smaller limit never gives fewer chunks. With overlap that is not always so, but the result is valid all the same, only perhaps not the most even one. It never happened in
+the corpus.
+
+**The title stands in front of every chunk** when it is embedded. "Our method is twice as fast" says nothing without it. It costs 14 tokens in the middle. A person and the language model
+get the text without it, because they see the title anyway.
+
+**Counting with MiniLM's own tokenizer.** Every sentence is counted once, and a chunk has the sum. That is exact, because this tokenizer cuts at spaces first. We compared the sum with a count of the
+whole text for all 7,555 chunks. Its file has a trap: it is set to cut and to fill every text to exactly 128 tokens, and every count would be 128. We switch both off. The version of the file is fixed.
+
+**What came out:** 7,555 chunks from 5,200 papers. 2,903 papers have one chunk, 2,240 have two, 56 have three and 1 has four. They have 53 to 256 tokens, 184 in the middle.
+
+*Not chosen:*
+
+- *Fixed windows of 256 tokens.* The simplest way, but they cut sentences in half.
+- *One vector per sentence.* It loses what "it" stands for, and gives about seven times as many vectors as papers.
+- *Cutting where the meaning changes.* It needs a vector for every sentence first, and an abstract mostly has one topic.
+- *A package for finding sentences.* It would probably do better on "etc." and "U.S.", but a missed border does little harm here.
