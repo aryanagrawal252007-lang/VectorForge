@@ -57,15 +57,16 @@ def quick_switching():
 
 
 def together(work, n_threads=8):
-    """Run work(0), work(1), ... on threads that all start at once. Raises their first error."""
+    """The results of work(0), work(1), ... on threads that all start at once. Raises their first
+    error."""
     start = threading.Barrier(n_threads)
 
     def run(number):
         start.wait()
-        work(number)
+        return work(number)
 
     with ThreadPoolExecutor(n_threads) as pool:
-        list(pool.map(run, range(n_threads)))
+        return list(pool.map(run, range(n_threads)))
 
 
 # --- run_chunks ----------------------------------------------------------------------------
@@ -155,9 +156,35 @@ def test_brute_force_on_larger_vectors_gives_the_same_bits():
         assert (got[0].tobytes(), got[1].tobytes()) == (one[0].tobytes(), one[1].tobytes())
 
 
-def test_the_compiled_search_gives_the_gil_back():
-    """If it did not, every answer would still be right, but threads would gain nothing."""
-    assert hnsw_fast.search_rows.targetoptions["nogil"] is True
+@pytest.mark.parametrize("name", ["search_rows", "insert_node"])
+def test_compiled_search_and_insert_give_the_gil_back(name):
+    """If they did not, every answer would still be right. But searches on several threads would
+    gain nothing, and searches during a build would take many times as long."""
+    assert getattr(hnsw_fast, name).targetoptions["nogil"] is True
+
+
+@pytest.mark.parametrize("storage", ["float32", "int8"])
+def test_builds_and_searches_at_the_same_time_do_not_disturb_each_other(storage):
+    """Compiled inserts of two indexes really run side by side, next to searches in a third."""
+
+    def build(seed):
+        index = HNSWIndex(DIM, m=8, ef_construction=40, seed=seed, storage=storage)
+        index.build(np.arange(N), DATA.vectors)
+        return {name: a.tobytes() for name, a in index.graph.saved_arrays().items()}
+
+    alone, searched = [build(0), build(1)], built("hnsw")
+    assert alone[0] != alone[1]
+    expected = searched.search_batch(DATA.queries, 10)
+
+    def work(i):
+        if i < 2:
+            return build(i)
+        return [searched.search_batch(DATA.queries, 10) for _ in range(10)]
+
+    first, second, *found = together(work, 4)
+    assert [first, second] == alone
+    for ids, dists in (pair for pairs in found for pair in pairs):
+        assert (ids.tobytes(), dists.tobytes()) == (expected[0].tobytes(), expected[1].tobytes())
 
 
 @pytest.mark.parametrize("kind", KINDS)

@@ -1007,7 +1007,8 @@ kind of Python loop as IVF. *Not chosen:* a limit in the code. The right number 
 
 **Why threads work here at all.** The GIL (global interpreter lock) lets only one thread run Python code at a
 time. NumPy gives it back during large operations, and our compiled search does too (`nogil=True` on
-`search_rows`). Python code between those calls still takes turns.
+`search_rows`). The compiled insert of HNSW (`insert_node`) gives it back since step 29, for searches that run next to a build. Python code
+between those calls still takes turns.
 
 - *Not chosen: processes.* Each has its own GIL, but also its own memory: the index would have to be copied or
   shared, and queries and results sent back and forth.
@@ -1037,8 +1038,8 @@ operations matters.
 | insert, delete, compact, build | **no** | **no** |
 
 Only one thread at a time may save. And nothing may use a collection before `load` has returned it. A search during a change could see half of it, for
-example a new vector whose links are not written yet. Nothing checks this rule. The lock that enforces it belongs to
-the REST API (step 29), the first place where strangers search and insert at the same time.
+example a new vector whose links are not written yet. The library does not check this rule. The REST API (step 29) enforces it with
+a lock, because there strangers search and insert at the same time.
 
 **Three things that searches did share** (every one has a test that fails without the fix):
 
@@ -1396,3 +1397,79 @@ a command by raising `Exit`, which is a `RuntimeError`, so our own handler caugh
 - **`k` is capped at the number of vectors** in `VectorForge.search`. An index pads its answer to k, so k = 10^18 asked for more memory than exists.
 - **A query with NaN or infinity is refused.** Before, all its distances were NaN and the "nearest" vectors were just the first ones.
 - **Metadata is one JSON object per line** (JSONL). *Not chosen:* one JSON list. With lines, an error has a line number.
+
+## The REST API (step 29)
+
+`vectorforge serve --data FOLDER` starts one program that keeps all collections of a folder in memory and answers over HTTP (`vectorforge/api.py`).
+A command of the CLI takes 0.44 s for an HNSW search of 0.2 ms, because it starts and loads everything again. A server does that once.
+
+**Who may do what at the same time,** in one collection:
+
+| | searches, info | insert, delete | build | save |
+|---|---|---|---|---|
+| **search, info** | yes | wait | yes | yes |
+| **insert, delete** | wait | one at a time | refused | wait |
+
+Two locks do this (`vectorforge/locks.py`), because "nobody else changes anything" and "nobody searches" are two different promises. A build needs only the first one.
+
+- **`ReadWriteLock`: many readers at once, or one writer alone.** A plain lock would make searches wait for each other. *Who goes first matters.* If readers
+  always did, searches that overlap without a gap would keep an insert out forever. If writers always did, inserts without a gap would keep the searches out. So they
+  alternate: a waiting writer stops new readers, and a writer that leaves lets in all readers that wait. A search waits for at most one insert.
+- **`ChangeGate`: one change at a time,** and during a build the others are refused at once.
+
+**Building next to the old index.** `VectorForge.rebuilt` makes a second collection from the vectors and leaves the first as it is. Searches go on with the old one for all
+the time that this takes, and then one assignment puts the new one in its place. A search that is running keeps the one it began with. Until then both are in memory.
+
+*No lock in the way is not enough.* At first a search during an HNSW build took 86 to 103 ms instead of 2 to 3 (rough test, 40K vectors). The compiled insert kept the GIL, so every time
+a search needed it, the search waited until Python took it away from the build, which can take 5 ms, and one request needs it many times. With `nogil=True` on `insert_node` it is free
+nearly all the time, and a search takes as long as usual. The graph is the same, bit for bit. The price: with one client searching without a pause, the build took about 1.5 times as long,
+because some 2,700 searches ran next to it instead of some 50.
+
+**No thread may wait too long, or too many wait.** FastAPI runs our functions in 40 threads, and a request that waits keeps its thread. Fifty inserts that wait for a
+build of 15 seconds would take all 40, and then no search could start, although no lock forbids it. Two rules prevent this:
+
+1. During a build every change gets the answer 503, "try again later", at once. Inserts that were already waiting when the build began are refused too.
+2. At most 16 changes may run or wait, in all collections together. The 17th gets 503 as well. So a slow insert cannot fill the threads either.
+
+More than 24 searches that wait for one insert can still fill the rest for a moment. They wait for that one insert and no longer.
+
+**The order of the locks,** always from left to right:
+
+    search          read side of the lock -> search place
+    insert, delete  change place -> gate -> write side of the lock
+    build, save     change place -> gate
+
+A deadlock is a circle: A waits for B, and B for A. There is none here. Whoever has a search place has all it needs, so it ends and gives the place back. So
+every reader ends, the writer gets in and ends, and the next change passes the gate. Nobody goes back to something further left.
+
+*Why the search place comes last:* there are only a few of them for the whole server. Taken before the lock, four searches that wait for an insert into one collection would
+hold all four, and searches in all other collections would stop too. A test does exactly this.
+
+**Search places.** A semaphore (a counter of free places) limits how many searches run at the same time. E12 showed that more threads than fast
+cores make every search much slower, so the default is 4. That is not final: through HTTP the server's own Python code competes for the GIL as well, and in rough trials 2 places were
+better for HNSW. E17 will decide it.
+
+**Saving** is a request of its own. Every save writes all vectors (O(ND)), so saving after each insert would make inserts slow. The price: what was not saved is lost
+when the server stops, and it then names those collections. *Not chosen:* a log of every change, which a database would keep.
+
+**What a request may look like** is checked by Pydantic before our code runs. Three settings matter:
+
+- *strict:* `"k": "5"` and `"k": true` are errors. Python would take `true` for 1.
+- *extra fields are forbidden.* With a typo like `were` for `where`, a search would otherwise ignore the filter, and nobody would notice.
+- *stop at the first bad number.* A batch full of NaN would otherwise make 128,000 error messages.
+
+**Never a 500 for bad input.** JSON has no NaN and no infinity, but Python reads and writes them all the same. Three cases needed care. FastAPI's own error message repeats the input,
+so a NaN in it would break the answer. 1e300 is a normal number in JSON and becomes infinity as float32. And two vectors with numbers around 1e30 have an infinite distance, which the
+answer could not hold. All of them are a 4xx with one sentence now. A `ValueError` from anywhere but the engine stays a 500, because then the bug is ours.
+
+**At most 1,000 vectors per insert.** While the server reads the JSON of a request, no other Python code of it runs.
+
+**Warm-up.** Numba compiles a function once more for every new kind of array. The server uses every compiled loop once before it listens: 0.3 s, and about 15 s after a fresh install.
+A test builds every index with every storage and metric afterwards, and fails if anything new is compiled. It found two gaps in the first version.
+
+*Not chosen:*
+
+- *`async` functions for our endpoints.* They run on the one thread that talks to all clients, so everybody would wait for a search.
+- *Several server processes.* Each would have its own copy of every collection, and their changes would drift apart.
+- *A request that deletes a collection.* Without passwords, a wrong request should not be able to delete files. Its folder can be deleted by hand.
+- *Passwords.* The server listens on 127.0.0.1 only, so other computers cannot reach it.

@@ -340,7 +340,7 @@ def _set_links(graph: GraphArrays, node: int, layer: int, ids: np.ndarray) -> No
     counts[row] = len(ids)
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def insert_node(
     space: Space, graph: GraphArrays, seen: Seen,
     node: int, level: int, entry_point: int, top: int, m: int, ef_construction: int,
@@ -351,6 +351,10 @@ def insert_node(
     The node already has its (empty) lists; entry_point and top are the graph's from before it
     was added. Greedy walks lead down to its level; then, on each of its layers, a wide walk
     finds candidates, m of them become its links, and each of those links back.
+
+    nogil: other threads go on while it runs. A server that builds a new index can then answer
+    searches in the old one at nearly full speed. It does not make this function safe to call
+    twice at once on one graph, or during a search in it.
     """
     vector = space.X[node].astype(np.float32)  # a copy
     if len(space.step):

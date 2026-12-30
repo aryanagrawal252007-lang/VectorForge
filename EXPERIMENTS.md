@@ -1993,3 +1993,47 @@ median of 20 loads; "later" is after 1,000 queries):
 
 **Limits.** One seed, two synthetic datasets, one size. The advantage of PQ should grow with the number of vectors scanned, and millions of vectors were not
 measured (planned with a real dataset). The layout comparison uses random data only.
+
+## E17. The REST API: what HTTP costs, and how many searches at once (step 29)
+
+**Question.** How much longer does a search take through HTTP than as a direct call, and where does the time go? How many searches should the server
+run at the same time ("search places"): 1, 2, 4, 8 or 40? How long do searches pause while 1,000 vectors are inserted, and what happens to them during a build?
+
+**Predictions** (written before any code of the step; clustered data, 128 dimensions, k = 10, server and clients on the same laptop):
+
+1. With one client, HTTP adds 0.5 to 1.0 ms to a search. That does not depend on N or on the index (at most 20% apart).
+2. So HNSW at 100K takes 5 to 8 times as long as a direct call, and brute force at 100K 1.2 to 1.35 times.
+3. Less than 10% of the added time is reading and checking the JSON. The rest is Python code of the server: HTTP, finding the function, passing the work to a thread
+   and back.
+4. HNSW: at most 1,500 requests per second, whatever the number of search places, because the server's own Python code runs on one core at a time. 1, 2 and 4 places are within
+   10% of each other. 8 and 40 are at most 20% worse: requests arrive too slowly for many searches to run at once.
+5. Brute force at 100K: 4 places answer 2.2 to 2.8 times as many requests as 1. 40 places answer at most half as many as 4.
+6. While 1,000 vectors are inserted into an index of 100K, the longest search takes 0.15 to 0.3 s with HNSW and at most 0.1 s with brute force.
+7. While HNSW is built from 100K vectors, searches go on, but the median search takes at least 5 ms: our compiled insert does not give back the GIL, and a thread
+   that wants it waits up to 5 ms every time.
+
+Three things were known before: reading a query of 128 numbers from JSON takes 0.024 ms and 1,000 vectors 26 ms (rough test), building HNSW from 100K vectors takes 15 s, and the
+results of E12 for direct calls from several threads.
+
+**Changed after the predictions.** `insert_node`, the compiled insert of HNSW, gives the GIL back now (`nogil=True`). So the reason in prediction 7 no longer holds for the
+code as it is, and 7 has to be judged with that one word taken out again.
+
+**Trials so far** (rough: one or two runs each, with a browser open, so they decide nothing):
+
+- HTTP adds about 1 ms to a search (2K and 5K vectors, one client). An empty request takes 0.22 ms.
+- Searches per second with 40 clients at 100K, two runs, for 1, 2 and 4 search places: about 168, 352 and 350 with brute force, and 684, 766 and 506 with HNSW. So 2 places may be
+  a better default than 4.
+- At 5K vectors, brute force with 4 places answered 1,125 searches per second when OpenBLAS had 16 threads, and 435 when it had one. We do not know why, and it was a
+  single run. The full benchmark does the same at 100K. Until then `OPENBLAS_NUM_THREADS=1` in the README is not certain to be the best choice for the server.
+- The longest search during an insert of 1,000 vectors, with only 5K stored: 33 ms with brute force and 114 ms with HNSW.
+- Brute force searched by one client while HNSW is built from 40K vectors, two runs each:
+
+| `insert_node` | usual search | median during the build | longest | build | searches meanwhile |
+|---|---:|---:|---:|---:|---:|
+| keeps the GIL | 2.5 to 3.3 ms | 86 to 103 ms | 217 to 233 ms | 4.3 s | 41 to 56 |
+| gives it back | 2.1 to 2.8 ms | 2.2 to 2.3 ms | 5 to 7 ms | 6.2 to 6.7 s | 2,666 to 2,864 |
+
+- The first HNSW search of a new server: 24 ms with the warm-up, 122 ms without, and 4.2 s without it when nothing is compiled yet.
+
+**Results.** Not measured yet: only the trials above, and a quick run of the script on 5K vectors. `python benchmarks/bench_api.py` writes the results (about 3 min).
+Still to be decided with them: 2 or 4 search places as the default, and how long searches pause during an insert at 100K.

@@ -1,4 +1,4 @@
-"""Command line: create, insert, build, search, delete, info and bench.
+"""Command line: create, insert, build, search, delete, info, bench and serve.
 
     vectorforge create papers --dim 128        an empty collection in the folder `papers`
     vectorforge insert papers vectors.npy      add vectors; search works from here on
@@ -14,7 +14,8 @@ is therefore its memory: a command loads it, and saves it again if it changed so
     or into Python or the REST API, which load a collection once.
   - A change is saved last and as a whole. If a command fails, the folder is what it was before.
   - One writer at a time. Two inserts at once would both load the old state, and the one that saves
-    last would undo the other. Nothing here prevents that.
+    last would undo the other. Nothing here prevents that. `serve` counts too: do not change a
+    collection from here while a server has it open.
 
 Results go to stdout, errors to stderr. Exit code 0: it worked. 1: the input was refused, with one
 line that says why. 2: the command itself was written wrongly (Typer's own checks).
@@ -32,7 +33,7 @@ import numpy as np
 import typer
 
 from vectorforge.datasets import make_clustered, make_random
-from vectorforge.engine import INDEXES, VectorForge
+from vectorforge.engine import INDEXES, VectorForge, check_settings
 from vectorforge.evaluation import add_speedup, evaluate, machine_info
 from vectorforge.persistence import IndexFileError, read_header
 
@@ -263,6 +264,7 @@ def build(
     """
     chosen = _parse_settings(settings)
     with _friendly_errors():
+        check_settings(index, chosen)
         if to is not None:
             _check_free(to)
         engine = VectorForge.load(collection)
@@ -416,3 +418,30 @@ def bench(
                 f"{name:<7} {r['recall@10']:9.3f}  {r['mean_ms']:12.3f}  {r['speedup']:6.1f}x"
                 f"  {r['build_s']:7.2f}  {r['memory_mb']:9.1f}"
             )
+
+
+@app.command()
+def serve(
+    data: Annotated[
+        Path, typer.Option(help="The folder with the collections.", show_default=False)
+    ],
+    port: Annotated[int, typer.Option(min=1, max=65535)] = 8000,
+    search_threads: Annotated[
+        int, typer.Option(min=1, help="Searches that may run at the same time.")
+    ] = 4,
+) -> None:
+    """Start the REST API: http://127.0.0.1:8000/docs shows and tries all requests.
+
+    It has no passwords, so it listens on this computer only. Changes are in memory until a request
+    saves them. Ctrl+C stops it.
+    """
+    try:
+        import uvicorn
+
+        from vectorforge.api import create_app
+    except ImportError as err:
+        _fail(f"the server needs two more packages: pip install 'vectorforge[api]' ({err})")
+    typer.echo("getting ready (the very first start takes some 15 seconds: Numba compiles) ...")
+    with _friendly_errors():
+        api = create_app(data, search_threads=search_threads)
+    uvicorn.run(api, host="127.0.0.1", port=port, access_log=False)

@@ -10,6 +10,7 @@ Numba, which is optional, only compiles our own loops.
 - **Three metrics:** squared Euclidean (`l2`), `cosine` and `dot`. A smaller distance always means more similar.
 - **Vectors as float32 or int8,** in memory or read from the disk
 - **Insert and delete at any time, filter by metadata, save and load** (no pickle), search with several threads
+- **Three ways to use it:** the command line, Python, and a REST API
 
 ## Install
 
@@ -20,7 +21,7 @@ git clone https://github.com/aryanagrawal252007-lang/VectorForge.git
 cd VectorForge
 python3 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install -e ".[fast]"           # [fast] adds Numba: the same results, but HNSW is much faster
+pip install -e ".[fast,api]"       # fast: Numba, for a much faster HNSW. api: the server
 ```
 
 ## A tour of the command line
@@ -75,6 +76,43 @@ OPENBLAS_NUM_THREADS=1 vectorforge bench --n 10000
 - The very first HNSW build takes about 5 seconds longer, because Numba compiles our code once and keeps the result.
 - `pq`, `ivfpq` and `storage=int8` keep rounded vectors only, and nothing else can be built from those. Use `--to` to keep the
   exact ones.
+
+## The REST API
+
+A command loads the collection every time. A server loads it once and then answers many requests:
+
+```bash
+OPENBLAS_NUM_THREADS=1 vectorforge serve --data .
+```
+
+`--data` is the folder that holds the collections, here the one from the tour. Then open http://127.0.0.1:8000/docs, where every request can
+be tried (the page needs the internet for its design). Or use a second terminal:
+
+```bash
+curl http://127.0.0.1:8000/collections/papers
+curl http://127.0.0.1:8000/collections -H 'Content-Type: application/json' -d '{"name": "small", "dim": 3}'
+curl http://127.0.0.1:8000/collections/small/vectors -H 'Content-Type: application/json' \
+  -d '{"vectors": [[0.1, 0.2, 0.3], [0.9, 0.8, 0.7]], "metadata": [{"year": 2021}, {"year": 2023}]}'
+curl http://127.0.0.1:8000/collections/small/search -H 'Content-Type: application/json' \
+  -d '{"vector": [0.1, 0.2, 0.3], "k": 5, "where": {"year": {"gte": 2020}}}'
+curl -X POST http://127.0.0.1:8000/collections/small/save
+```
+
+| request | what it does |
+|---|---|
+| `GET /collections`, `POST /collections` | list them, create one |
+| `GET /collections/{name}` | what it holds, and whether it has unsaved changes |
+| `POST /collections/{name}/vectors` | insert up to 1,000 vectors, with ids and metadata if wanted |
+| `POST /collections/{name}/delete` | delete vectors by id |
+| `POST /collections/{name}/search` | the k nearest (k up to 1,000), with a filter if wanted |
+| `POST /collections/{name}/build` | put the vectors behind another index; searches go on meanwhile |
+| `POST /collections/{name}/save` | write the collection to the disk |
+
+- **Changes are only in memory until `save`.** When the server stops, it names the collections with unsaved changes.
+- During a build, changes get the answer 503 "try again later".
+- It has no passwords, so it listens on your own computer only.
+- Do not change a collection with the command line while the server has it open.
+- The very first start takes about 15 seconds, because Numba compiles our code once and keeps the result.
 
 ## From Python
 

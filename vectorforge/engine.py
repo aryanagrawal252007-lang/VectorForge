@@ -68,13 +68,22 @@ def _check_values(settings: Mapping[str, Any]) -> None:
         raise ValueError(f"seed must be a whole number from 0 on, got {seed!r}")
 
 
-def _make_index(index: str, dim: int, metric: str, settings: Mapping[str, Any]) -> Index:
-    """A new, empty index. Without the check a wrong name would be a TypeError about __init__."""
+def check_settings(index: str, settings: Mapping[str, Any]) -> None:
+    """Raise ValueError for an unknown index type, or a setting it does not have.
+
+    For settings that come from outside, call this before `create` or `build`. Python would take
+    one that is named like an argument of theirs ("dim", "n_threads") for that argument.
+    """
     known = index_settings(index)
     unknown = [name for name in settings if name not in known]
     if unknown:
         raise ValueError(f"{index} has no setting {unknown[0]!r}; it has: {', '.join(known)}")
     _check_values(settings)
+
+
+def _make_index(index: str, dim: int, metric: str, settings: Mapping[str, Any]) -> Index:
+    """A new, empty index. Without the check a wrong name would be a TypeError about __init__."""
+    check_settings(index, settings)
     return INDEXES[index](dim, metric, **settings)
 
 
@@ -99,10 +108,10 @@ class VectorForge:
     was not used since the last change costs O(N) once (Index.allow, MetadataStore.ids_where).
 
     Threads: any number of threads may search and read metadata at the same time, also while one
-    of them saves. None of that may run during an insert, delete, build or compact, and nothing may
-    use a collection before load has returned it: such a search could see half of the change.
-    Nothing here checks this; whoever changes a collection that others are searching has to put a
-    lock around both.
+    of them saves or runs `rebuilt`. None of that may run during an insert, delete, build or
+    compact, and nothing may use a collection before load has returned it: such a search could see
+    half of the change. Nothing here checks this; whoever changes a collection that others are
+    searching has to put a lock around both, as the REST API does (vectorforge.api).
     """
 
     def __init__(self, index: Index) -> None:
@@ -238,6 +247,17 @@ class VectorForge:
 
         Ids and metadata stay. Deleted vectors are left out. The new index is finished before it
         replaces the old one, so an error changes nothing; until then both are in memory.
+        `rebuilt` explains the rest.
+        """
+        self._index = self.rebuilt(index, n_threads=n_threads, **settings)._index
+        self._filters.clear()  # they were made by the old index
+
+    def rebuilt(self, index: str, *, n_threads: int = 1, **settings: Any) -> Self:
+        """A new collection with the same vectors behind another index. This one stays as it is.
+
+        For a server: it only reads, so searches may go on meanwhile, on this collection. The
+        caller then uses the new one instead. Both share one metadata store, so do not change
+        either of them before the old one is no longer used.
 
         It needs the exact vectors. A collection whose storage is int8, pq or none has kept only
         rounded ones, or none. Building from rounded vectors would round them a second time and
@@ -264,8 +284,9 @@ class VectorForge:
             alive = ids >= 0
             ids, vectors = ids[alive], vectors[alive]
         new.build(ids, vectors, **options)
-        self._index = new
-        self._filters.clear()  # they were made by the old index
+        collection = type(self)(new)
+        collection._metadata = self._metadata
+        return collection
 
     def set_search(self, **settings: int) -> None:
         """Change settings that need no rebuild: nprobe, ef_search, n_probes or rerank, whichever

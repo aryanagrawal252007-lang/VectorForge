@@ -1,6 +1,7 @@
 """Tests for the command line, run in-process with Typer's CliRunner (no subprocess)."""
 
 import json
+import sys
 
 import numpy as np
 import pytest
@@ -280,6 +281,33 @@ def test_build_to_another_folder_keeps_the_exact_vectors(paper, tmp_path):
     assert "exact vectors are gone" in error("build", other, "--index", "hnsw")
     assert "exists already" in error("build", paper, "--index", "hnsw", "--to", other)
     assert "note" in run("build", paper, "--index", "flat", "--set", "storage=int8").stdout
+
+
+@pytest.mark.parametrize("setting", ["index=5", "n_threads=2", "self=1"])
+def test_a_setting_named_like_an_argument_is_an_error_and_no_traceback(paper, setting):
+    before = files(paper)
+    assert "no setting" in error("build", paper, "--index", "ivf", "--set", setting)
+    assert files(paper) == before
+
+
+# --- serve (test_api.py tests the server itself) -------------------------------------------
+
+
+def test_serve_listens_on_this_computer_only(paper, monkeypatch):
+    uvicorn = pytest.importorskip("uvicorn")
+    started = {}
+    monkeypatch.setattr(uvicorn, "run", lambda api, **options: started.update(options, api=api))
+    run("serve", "--data", paper.parent, "--port", 8123)
+    assert (started["host"], started["port"]) == ("127.0.0.1", 8123)
+    assert started["api"].title == "VectorForge"
+
+
+def test_serve_says_what_is_wrong(paper, monkeypatch):
+    pytest.importorskip("uvicorn")
+    (paper / "header.json").write_text("{")
+    assert "header.json" in run("serve", "--data", paper.parent, code=1).stderr
+    monkeypatch.setitem(sys.modules, "uvicorn", None)  # as if it were not installed
+    assert "pip install 'vectorforge[api]'" in error("serve", "--data", paper.parent)
 
 
 # --- bench, and Typer's own checks --------------------------------------------------------

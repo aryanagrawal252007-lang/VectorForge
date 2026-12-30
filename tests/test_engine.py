@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from vectorforge.engine import INDEXES, Hit, VectorForge
+from vectorforge.engine import INDEXES, Hit, VectorForge, check_settings
 from vectorforge.indexes.base import MISSING_ID, Index
 from vectorforge.indexes.flat import FlatIndex
 
@@ -193,6 +193,24 @@ def test_a_build_that_fails_keeps_the_old_index(name, settings, message):
         engine.build(name, **settings)
     assert engine.index is index
     assert len(engine.search(QUERIES[0], 10)) == 10
+
+
+def test_rebuilt_leaves_the_old_collection_as_it_was():
+    """What a server needs: searches go on with the old one while the new one is made."""
+    old = filled()
+    index, before = old.index, old.search(QUERIES[0], 5)
+    new = old.rebuilt("hnsw", m=8)
+    assert old.index is index and old.search(QUERIES[0], 5) == before
+    assert (new.info()["index"], new.info()["settings"]["m"]) == ("hnsw", 8)
+    assert new.metadata(before[0].id) == old.metadata(before[0].id) != {}
+
+
+def test_check_settings_knows_the_names_that_belong_to_the_arguments():
+    """create(dim, metric, index) and build(index, n_threads) would take these for themselves."""
+    check_settings("hnsw", {"m": 8})
+    for name in ("dim", "metric", "index", "n_threads", "self", "compiled"):
+        with pytest.raises(ValueError, match=f"no setting '{name}'"):
+            check_settings("hnsw", {name: 1})
 
 
 def test_build_with_several_threads_gives_the_same_index():
