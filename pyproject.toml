@@ -48,3 +48,4 @@ extend-select = ["B", "I", "UP", "NPY"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]  # so that the tests find apps/, which is not part of the installed package

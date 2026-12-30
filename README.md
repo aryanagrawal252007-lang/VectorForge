@@ -131,6 +131,18 @@ db.save("my-collection")
 db = VectorForge.load("my-collection")
 ```
 
+## The papers for the question-answering app
+
+The app in `apps/rag` (in progress) answers questions from machine learning papers. This downloads their titles and abstracts from arXiv into
+`data/arxiv.jsonl`, and shows how many there are per year and topic, and three of them to read:
+
+```bash
+python -m apps.rag.corpus --show 3
+```
+
+It takes about 4 minutes, because arXiv allows one request every three seconds. If it is interrupted, the same command goes on where it stopped.
+`apps/rag/arxiv_ids.txt` lists the papers with their versions, so everybody gets the same ones.
+
 ## Which index?
 
 100,000 clustered vectors of 128 numbers, k = 10, one query at a time, one thread, on a laptop (Intel i7-1360P):

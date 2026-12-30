@@ -1473,3 +1473,44 @@ A test builds every index with every storage and metric afterwards, and fails if
 - *Several server processes.* Each would have its own copy of every collection, and their changes would drift apart.
 - *A request that deletes a collection.* Without passwords, a wrong request should not be able to delete files. Its folder can be deleted by hand.
 - *Passwords.* The server listens on 127.0.0.1 only, so other computers cannot reach it.
+
+## The corpus of the RAG app (step 30)
+
+A corpus is the collection of texts that the app searches. Ours is titles and abstracts of machine learning papers from arXiv (`apps/rag/corpus.py`), with
+authors, date, main category and link, because an answer has to name its sources and a search should be able to filter by year and topic.
+
+**Which papers: the same number from every quarter.** arXiv lists 1,246 papers in our six categories for June 2017 and 6,023 for June 2023. In a plain random sample a
+filter on an old year would find little. So we split by quarter first and then sample in each one (stratified sampling). The price: the corpus says nothing about how the
+number of papers grew.
+
+**Within a quarter: six small requests, not one large one.** arXiv sends papers by date, so 120 in one block would be the work of a few days at most, and in the week of a
+conference deadline many of them would be about the same things. The quarter is cut into six equal parts, and each part gives 20 papers from a random moment on. The moments
+depend on the seed only. They are never in the last three days of a part, so that a weekend cannot leave too few papers. Still, 20 papers that follow each other are not 20
+independent draws. *Not chosen:* 120 requests for one paper each, which would take hours.
+
+**What came out:** 5,200 papers, exactly 120 from every quarter from 2016 to September 2026 and the 40 chosen by hand. The 120 come from 6 to 11 different days. The main category is cs.CV
+for 1,420 of them, cs.LG 1,120, cs.CL 747, cs.AI 347, stat.ML 270 and cs.IR 141. The other 1,155 have another main category, such as eess.IV or cs.RO, and name one of our six as a further
+one. An abstract has 168 words in the middle and 333 at most. About 9% contain formulas in LaTeX, which we keep as they are.
+
+**40 well-known papers were added by hand** (Attention Is All You Need, BERT, HNSW, ...), so that there are questions whose answer everybody can check. They are not a sample, and an
+evaluation that asks only about them would say little about the rest. Their titles are written next to their numbers and compared before the long download begins.
+
+**The same corpus for everybody.** A choice is written to `apps/rag/arxiv_ids.txt` with the version of every paper (`1706.03762v7`), and arXiv sends exactly that version. The list is
+in git, the texts are not. Downloading by the list gave a file that was byte for byte the same as the first one. *Not chosen:* only the seed. Papers are withdrawn or get another category, so the same request can give other papers next year.
+
+**The year is that of the first version.** arXiv also gives the date of the last update. A paper from 2009 that we looked at was updated in October 2026.
+
+**What is left out:** withdrawn papers, abstracts of fewer than 30 words, and papers whose title came before. A withdrawn paper often keeps its abstract, and only the comment of the
+authors says so. Each request asks for five papers more than needed to replace them.
+
+**A download that can be interrupted.** Every answer is written to a progress file at once, one line with the request it belongs to. The next run reads the file and asks only for the
+rest. A line that was not finished is cut off. The corpus itself is written at the end, under another name first, so a half-finished one never looks like a complete one.
+
+**Being a good guest.** arXiv allows one request every three seconds. We count from the end of an answer, and wait twice as long after every failure. arXiv
+sometimes finds papers but sends none, which counts as a failure too.
+
+*Not chosen:*
+
+- *Datasets on Hugging Face.* The complete one is 2.7 GB, and its filter service did not answer some of our requests. A small one has no dates and no categories.
+- *Our own PDFs.* Getting clean text out of a PDF is a project of its own.
+- *A package for arXiv, or for reading feeds.* The answer is a small XML file, and Python reads it.
