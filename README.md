@@ -137,6 +137,7 @@ The app in `apps/rag` (in progress) answers questions from machine learning pape
 `data/arxiv.jsonl`, and shows how many there are per year and topic, and three of them to read:
 
 ```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu   # Linux: else pip adds NVIDIA's large packages
 pip install -e ".[fast,api,rag]"
 python -m apps.rag.corpus --show 3
 ```
@@ -148,6 +149,14 @@ The next command cuts them into 7,555 chunks, pieces of text that the embedding 
 
 ```bash
 python -m apps.rag.chunking --show 2
+```
+
+Then MiniLM, a small pretrained model, turns each chunk into a vector of 384 numbers, and VectorForge stores them in an HNSW index. The first run downloads the model (91 MB) and
+takes about 4 minutes. After that, questions are answered from the folder `data/papers`:
+
+```bash
+python -m apps.rag.index --ask "self-attention in transformer networks"
+python -m apps.rag.index --ask "reducing hallucinations of language models" --since 2024 -k 3
 ```
 
 ## Which index?

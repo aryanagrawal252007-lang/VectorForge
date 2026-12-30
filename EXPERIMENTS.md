@@ -2037,3 +2037,57 @@ code as it is, and 7 has to be judged with that one word taken out again.
 
 **Results.** Not measured yet: only the trials above, and a quick run of the script on 5K vectors. `python benchmarks/bench_api.py` writes the results (about 3 min).
 Still to be decided with them: 2 or 4 search places as the default, and how long searches pause during an insert at 100K.
+
+## E18. Real vectors: what embedding costs, and which index suits 7,000 chunks (step 32)
+
+**Question.** How long does MiniLM need per chunk and per question? How do brute force, IVF and HNSW compare on real text vectors, in build time, search time and recall? And three
+questions that earlier steps left open, because our synthetic data could not answer them: is M = 32 worth it for HNSW (E8), does int8 lose more on real vectors (E14), and does PQ need more
+than 256 training vectors (E15)?
+
+**Predictions** (written before any code of the step; cosine, 384 dimensions, k = 10; 300 papers are left out of the index and their titles are the queries, so about 7,100 chunks are stored):
+
+1. Embedding: 10 to 25 ms per chunk in batches of 32, so 1.5 to 3 minutes for all. One question (a title, about 16 tokens) alone: 4 to 10 ms.
+2. Brute force: 0.35 to 0.65 ms per query. That follows from 0.17 ms for 10K vectors of 128 numbers: 2.1 times as many numbers, and they no longer fit into the fast part of the cache.
+3. HNSW with default settings (M 16, ef_construction 100, ef_search 50): 0.10 to 0.20 ms and a recall@10 of 0.96 to 0.99. Its build takes 1 to 2 s.
+4. IVF with default settings (84 cells, nprobe 8): recall@10 of 0.80 to 0.92. That is less than on our synthetic clusters, because topics of papers overlap.
+5. So HNSW is 3 to 5 times as fast as brute force, but the whole way from a question to its chunks gets less than 10% faster, because embedding the question takes most of the time.
+6. HNSW with M = 32: at most 0.01 more recall than M = 16 at the same ef_search, and not faster at equal recall.
+7. int8 loses 0.01 to 0.03 of recall@10 with brute force, as on synthetic data (0.970 there). No dimension has outliers that make it much worse.
+8. PQ with 48 bytes, 8 dimensions per piece: recall@10 between 0.45 and 0.65 without re-ranking. With all vectors for training instead of 256 it is at least 0.05 better, unlike on
+   synthetic data, because real vectors have structure to learn.
+
+What was known before: the number of tokens per chunk (184 in the middle, step 31) and the results on synthetic data. 1 and 8 are guesses; no model was run.
+
+**Trials so far.** The recall numbers below are final: they depend on the data and the seed, not on how busy the computer is. The times are rough: one run of `--quick` with a browser open,
+on battery. 7,111 chunks are stored, and the queries are 300 titles.
+
+| index | setting | recall@10 | recall@1 | ms per query (rough) |
+|---|---|---:|---:|---:|
+| brute force | | 1.000 | 1.000 | 0.66 |
+| brute force, int8 | | 0.997 | 1.000 | 0.38 |
+| IVF, 84 cells | nprobe 4 | 0.806 | 0.900 | 0.26 |
+| | nprobe 8 (default) | 0.911 | 0.970 | 0.37 |
+| | nprobe 16 | 0.958 | 0.987 | 0.60 |
+| | nprobe 32 | 0.992 | 0.997 | 0.99 |
+| HNSW, M = 16 | ef_search 10 | 0.867 | 0.947 | 0.10 |
+| | ef_search 20 | 0.939 | 0.963 | 0.13 |
+| | ef_search 50 (default) | 0.989 | 0.997 | 0.22 |
+| | ef_search 100 | 0.998 | 1.000 | 0.31 |
+| HNSW, M = 32 | ef_search 10 | 0.884 | 0.953 | 0.11 |
+| | ef_search 20 | 0.953 | 0.980 | 0.13 |
+| | ef_search 50 | 0.992 | 0.997 | 0.21 |
+| | ef_search 100 | 0.999 | 1.000 | 0.32 |
+| HNSW, int8 | ef_search 50 | 0.986 | 1.000 | 0.16 |
+| PQ, 48 bytes | 256 vectors for training | 0.680 | 0.503 | 0.38 |
+| | 1,024 | 0.699 | 0.537 | 0.38 |
+| | 4,096 | 0.728 | 0.650 | 0.37 |
+| | all 7,111 (default) | 0.742 | 0.630 | 0.38 |
+
+- **int8 loses almost nothing on these vectors:** 0.003 of recall@10, against 0.030 on synthetic data. Its worry, an extreme value that makes all steps of a dimension wide, does not occur: every
+  dimension reaches over 6.3 to 8.9 standard deviations. (Three of the 384 dimensions are 0 in every vector. That is how the model is.)
+- **PQ does learn something here:** all vectors for training instead of 256 give 0.062 more recall. On synthetic data they gave nothing.
+- **IVF needs many cells:** 8 of 84 for 0.911, and at 0.99 it is slower than brute force. Real topics have no clear borders.
+- **Embedding all 7,555 chunks took 224 s,** 30 ms each, with 4 threads and other programs running. Larger batches did not help on this processor: in two rounds, 21 to 24 ms per chunk
+  with 8 at a time, 26 to 33 with 32, and 36 to 39 with 96. So 8 is the default. One question takes about 5 ms, many times as long as any of these searches.
+
+**Results.** The full benchmark was not run yet: `python benchmarks/bench_rag.py` (about 2 min) measures the times properly. The predictions are judged with it.

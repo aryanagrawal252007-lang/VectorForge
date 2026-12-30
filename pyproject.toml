@@ -30,6 +30,8 @@ api = [
 # The question-answering app in apps/rag.
 rag = [
     "tokenizers>=0.23.1,<0.24",  # counts tokens as the models do; transformers 5 needs this range
+    "transformers>=5.27,<6",  # runs the pretrained embedding model
+    "torch>=2.16",  # what transformers computes with; README.md says how to get the small version
 ]
 dev = [
     "pytest>=8",

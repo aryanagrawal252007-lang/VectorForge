@@ -1552,3 +1552,39 @@ whole text for all 7,555 chunks. Its file has a trap: it is set to cut and to fi
 - *One vector per sentence.* It loses what "it" stands for, and gives about seven times as many vectors as papers.
 - *Cutting where the meaning changes.* It needs a vector for every sentence first, and an abstract mostly has one topic.
 - *A package for finding sentences.* It would probably do better on "etc." and "U.S.", but a missed border does little harm here.
+
+## Embedding and the collection (step 32)
+
+An embedding is a vector that stands for the meaning of a text. Texts about similar things get vectors that point in similar directions. `apps/rag/embed.py` makes them with MiniLM
+(`all-MiniLM-L6-v2`), a small network that others have trained, and `apps/rag/index.py` puts them into VectorForge.
+
+**From tokens to one vector.** The network gives a vector of 384 numbers for every token. We average them (mean pooling), because the model was trained to be used that way, and scale the result to
+length 1. The texts of a batch are filled up to the same length with empty tokens (padding), and the network computes numbers for those too. They must not count. For "fast" = (1, 0),
+"search" = (0, 1) and padding = (8, 0), the average of the two words points to (0.71, 0.71), and with the padding to (0.99, 0.11). Nothing would warn us: a text would simply get another vector
+depending on what it shares a batch with. A test compares every text alone and in batches of all sizes.
+
+**Without the package sentence-transformers.** It is allowed, and it does all of this. But it installs scikit-learn and SciPy, whose clustering and search functions are forbidden here. We want to be able to say
+that they are not even installed. So `transformers` runs the network, and the averaging is ours. On 40 chunks the result differs from the reference code on the page of the model by at most 0.0000001.
+
+**Texts of similar length share a batch,** or the padding would cost as much as real tokens. Batches of 8, because larger ones are not faster on a processor (E18).
+
+**Nothing is cut off silently.** A text of more than 256 tokens is an error. The chunks are never longer (step 31), so this protects against long questions.
+
+**HNSW with cosine, built from a brute-force collection.** `make_collection` inserts everything and then calls `build`. That works for every index, also for IVF and PQ, which have to see
+all vectors first. At 7,555 chunks HNSW is not needed: brute force takes less than 1 ms, and embedding the question some 5 ms. The app uses HNSW because it can grow, and because comparing the two is
+part of the demo.
+
+**Everything about a chunk is metadata, also its text.** So there is one folder and one lookup, and a chunk can never be shown with the text of another one.
+*The price:* the metadata takes 36 MB for 8 MB of data, three times as much as the vectors. The table is sorted by value and its second index has every value again, which is right for a year and wasteful for
+a text of 1,000 characters. Without the texts it would be 7 MB. *Possible later improvement:* keep long texts in a table of their own, without sorting them.
+
+**People see the cosine, where 1 is closest.** Inside, everything stays a distance.
+
+**What the first questions showed.** For "attention mechanism", three of the first five results are about transformers. The first two are about human attention and the attention of drivers, and
+"Attention Is All You Need" comes at place 256. HNSW returned exactly what a comparison with all vectors returns, so this is how MiniLM understands these two words. "Self-attention in transformer networks" gives
+five fitting chunks. A search by meaning does not know which paper is famous, and it does not look for the exact words. Step 35 measures how often the right paper is found.
+
+*Not chosen:*
+
+- *A larger embedding model.* Better ones exist, but they are several times slower without a graphics card.
+- *A sum or the largest value instead of the mean, or the vector of the first token.* Other models use them. This one was trained with the mean.
